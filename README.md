@@ -34,5 +34,5 @@ pyinstaller --windowed --onedir --noupx --name TaskMaster --icon assets/icon.ico
 
 ## Releasing a new version
 1. Change `APP_VERSION` in `src/task_master.pyw` and add notes at the top of `CHANGELOG.md`.
-2. Commit, then `git tag v2.0.1` and `git push --tags`.
-3. GitHub Actions builds the installer and publishes the Release. Running copies offer the update.
+2. Commit and push to `main`.
+3. GitHub Actions builds the installer, creates the tag and publishes the Release. Running copies offer the update.

@@ -1,10 +1,12 @@
 name: Build & Release
 
-# Push a tag like v2.0.1 -> GitHub builds TaskMaster.exe + the installer and publishes a Release.
-# The app checks these Releases for updates.
+# Change APP_VERSION in src/task_master.pyw and push to main -> GitHub builds TaskMaster.exe + the
+# installer and publishes Release vX.Y.Z (the tag is created here). Running apps then offer the update.
+# Pushes that don't change the version are skipped (the release already exists).
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["src/**", "installer/**", "assets/**", "CHANGELOG.md", ".github/workflows/**"]
   workflow_dispatch:
 
 permissions:
@@ -27,14 +29,19 @@ jobs:
 
       - name: Version
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $v = (Select-String -Path src/task_master.pyw -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
-          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}".TrimStart("v") -ne $v) {
-            Write-Error "Tag ${{ github.ref_name }} does not match APP_VERSION $v"; exit 1 }
           "VERSION=$v" >> $env:GITHUB_ENV
+          gh release view "v$v" -R "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) { "EXISTS=1" >> $env:GITHUB_ENV; Write-Host "Release v$v already exists - nothing to do" }
+          else { "EXISTS=0" >> $env:GITHUB_ENV }
+          $global:LASTEXITCODE = 0
           python build/make_version_info.py $v
 
       - name: Build TaskMaster.exe (one folder, no UPX = fewer antivirus false alarms)
+        if: env.EXISTS == '0'
         run: >
           pyinstaller --noconfirm --clean --windowed --onedir --noupx
           --name TaskMaster --icon assets/icon.ico
@@ -44,6 +51,7 @@ jobs:
           src/task_master.pyw
 
       - name: Build installer
+        if: env.EXISTS == '0'
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -52,23 +60,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Checksums
+        if: env.EXISTS == '0'
         shell: pwsh
         run: |
           $f = Get-Item "dist-installer\TaskMaster-Setup-$env:VERSION.exe"
           $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
           "$h  $($f.Name)" | Out-File -Encoding ascii dist-installer\SHA256SUMS.txt
 
+      - name: Release notes (top section of CHANGELOG.md)
+        if: env.EXISTS == '0'
+        shell: pwsh
+        run: |
+          $lines = Get-Content CHANGELOG.md
+          $out = @(); $n = 0
+          foreach ($l in $lines) { if ($l -match '^## ') { $n++; if ($n -gt 1) { break } }; $out += $l }
+          $out | Set-Content -Encoding utf8 notes.md
+
       - name: Publish release
-        if: github.ref_type == 'tag'
+        if: env.EXISTS == '0'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "CHANGELOG.md"
-          gh release create "${{ github.ref_name }}" "dist-installer\TaskMaster-Setup-$env:VERSION.exe" "dist-installer\SHA256SUMS.txt" `
-            --title "Task Master $env:VERSION" --notes-file $notes
+          gh release create "v$env:VERSION" "dist-installer\TaskMaster-Setup-$env:VERSION.exe" "dist-installer\SHA256SUMS.txt" `
+            --target "${{ github.sha }}" --title "Task Master $env:VERSION" --notes-file notes.md
 
       - uses: actions/upload-artifact@v4
+        if: env.EXISTS == '0'
         with:
           name: TaskMaster-${{ env.VERSION }}
           path: dist-installer/*
