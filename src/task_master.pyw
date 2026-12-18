@@ -1,0 +1,5300 @@
+#!/usr/bin/env python3
+"""
+Task Master - ultra-light desktop To-Do + Screen Time widget for Windows.
+https://github.com/sasindu-udantha/Task_master
+
+* tkinter + ctypes + sqlite3 (Pillow optional, for the Google profile photo).
+* Google Calendar two-way sync, auto-update from GitHub Releases.
+* Sits ON the desktop (behind your apps, visible on Win+D), or bottom / on top.
+* To-do tasks with start + end time, up to months ahead, calendar view.
+* NVIDIA-style slide-in notifications 5 min before, at start, at end.
+* Confetti + chime when you finish a task on time.
+* Screen time: real active time (keyboard/mouse input from Windows itself),
+  per app, per website (from the browser tab title), per hour, last 7 days.
+* Runs at below-normal priority, samples once every 2 s, ~0% CPU, 0 GPU.
+"""
+import os, sys, re, json, math, time, random, wave, array, sqlite3, calendar, subprocess, traceback
+import glob, shutil, tempfile, pathlib, threading, queue, secrets, hashlib, base64, webbrowser
+import urllib.request, urllib.error
+from urllib.parse import urlparse, urlencode, parse_qs, quote
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import datetime as dt
+import tkinter as tk
+import tkinter.font as tkfont
+import ctypes
+
+IS_WIN = sys.platform == "win32"
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+APP_NAME = "Task Master"
+APP_VERSION = "2.0.0"
+GITHUB_REPO = "sasindu-udantha/Task_master"
+MUTEX_NAME = "TaskMaster_SingleInstance"
+OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
+
+FROZEN = getattr(sys, "frozen", False)            # running as the installed .exe
+SCRIPT = os.path.abspath(sys.executable if FROZEN else __file__)
+APP_DIR = os.path.dirname(SCRIPT)
+RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)        # bundled files (icons)
+if not os.path.isdir(os.path.join(RES_DIR, "assets")):
+    RES_DIR = os.path.dirname(APP_DIR)            # running from the repo: src/.. holds assets/
+if os.environ.get("TASKMASTER_DATA"):
+    BASE = os.environ["TASKMASTER_DATA"]
+elif IS_WIN:
+    BASE = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
+else:
+    BASE = os.path.join(os.path.expanduser("~"), ".taskmaster")
+os.makedirs(BASE, exist_ok=True)                  # your data lives here, apart from the program
+DB_PATH = os.path.join(BASE, "taskmaster.db")
+CFG_PATH = os.path.join(BASE, "config.json")
+LOG_PATH = os.path.join(BASE, "taskmaster.log")
+SND_DIR = os.path.join(BASE, "sounds")
+TOKEN_PATH = os.path.join(BASE, "google_token.bin")
+
+
+def asset(name):
+    return os.path.join(RES_DIR, "assets", name)
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
+# Win32 helpers (ctypes only, no extra packages)
+# ----------------------------------------------------------------------------
+if IS_WIN:
+    from ctypes import wintypes as wt
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi")
+    except OSError:
+        dwmapi = None
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                    ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+    class POWER_THROTTLING(ctypes.Structure):
+        _fields_ = [("Version", wt.ULONG), ("ControlMask", wt.ULONG), ("StateMask", wt.ULONG)]
+
+    user32.GetForegroundWindow.restype = wt.HWND
+    user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+    user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+    user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    user32.MonitorFromWindow.restype = wt.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFO)]
+    user32.GetParent.argtypes = [wt.HWND]
+    user32.GetParent.restype = wt.HWND
+    user32.SetParent.argtypes = [wt.HWND, wt.HWND]
+    user32.SetParent.restype = wt.HWND
+    user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    user32.FindWindowW.restype = wt.HWND
+    user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wt.UINT]
+    user32.IsWindow.argtypes = [wt.HWND]
+    user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+    kernel32.GetTickCount.restype = wt.DWORD
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                                    ctypes.POINTER(wt.DWORD)]
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.GetCurrentProcess.restype = wt.HANDLE
+    kernel32.SetPriorityClass.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+    kernel32.CreateMutexW.restype = wt.HANDLE
+    WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG,
+                                      wt.DWORD, wt.DWORD)
+    user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, WINEVENTPROC, wt.DWORD,
+                                       wt.DWORD, wt.DWORD]
+    user32.SetWinEventHook.restype = wt.HANDLE
+    user32.UnhookWinEvent.argtypes = [wt.HANDLE]
+    ENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    user32.EnumWindows.argtypes = [ENUMPROC, wt.LPARAM]
+    user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+    user32.GetWindow.restype = wt.HWND
+    user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+
+
+def idle_seconds():
+    """Seconds since the last keyboard/mouse input (straight from Windows)."""
+    if not IS_WIN:
+        return 0.0
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(lii)
+    if not user32.GetLastInputInfo(ctypes.byref(lii)):
+        return 0.0
+    return ((kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+_pid_cache = {}
+
+
+def exe_of(pid):
+    if pid in _pid_cache:
+        return _pid_cache[pid]
+    name = ""
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if h:
+        size = wt.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            name = os.path.basename(buf.value).lower()
+        kernel32.CloseHandle(h)
+    if len(_pid_cache) > 400:
+        _pid_cache.clear()
+    _pid_cache[pid] = name
+    return name
+
+
+def foreground():
+    """(hwnd, exe, title, pid) of the window you are looking at."""
+    if not IS_WIN:
+        return 0, "", "", 0
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0, "", "", 0
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return hwnd, exe_of(pid.value), buf.value, pid.value
+
+
+def class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, buf, 128)
+    return buf.value
+
+
+def is_fullscreen(hwnd):
+    """True when a game / video covers the whole monitor (taskbar hidden)."""
+    if not IS_WIN or not hwnd:
+        return False
+    if class_name(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return False
+    r = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return False
+    mon = user32.MonitorFromWindow(hwnd, 2)
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+        return False
+    m = mi.rcMonitor
+    return r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom
+
+
+def work_area(root):
+    if IS_WIN:
+        r = wt.RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):
+            return r.left, r.top, r.right, r.bottom
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 40
+
+
+def dark_titlebar(win):
+    if not (IS_WIN and dwmapi):
+        return
+    try:
+        win.update_idletasks()
+        hwnd = user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def set_capture_hidden(win, hidden):
+    """Windows 10 (2004+) / 11: exclude a window from OBS, Game Bar, screenshots, screen share."""
+    if not IS_WIN:
+        return
+    try:
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+        if not user32.SetWindowDisplayAffinity(hwnd, 0x11 if hidden else 0):
+            if hidden:
+                user32.SetWindowDisplayAffinity(hwnd, 0x01)   # older Windows: shows as black
+    except Exception:
+        pass
+
+
+WIN11 = IS_WIN and sys.getwindowsversion().build >= 22000
+
+
+def round_corners(win, small=False):
+    """Windows 11: let the system draw smooth rounded corners + a thin border (antialiased)."""
+    if not (IS_WIN and dwmapi):
+        return
+    try:
+        hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
+        pref = ctypes.c_int(3 if small else 2)                       # DWMWCP_ROUNDSMALL / ROUND
+        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
+        r, g, b = _rgb(BORDER)
+        col = ctypes.c_uint(r | (g << 8) | (b << 16))
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)  # border colour
+    except Exception:
+        pass
+
+
+def set_low_priority():
+    if not IS_WIN:
+        return
+    try:
+        hp = kernel32.GetCurrentProcess()
+        kernel32.SetPriorityClass(hp, 0x00004000)  # BELOW_NORMAL
+        st = POWER_THROTTLING(1, 1, 1)             # EcoQoS / power throttling
+        kernel32.SetProcessInformation(hp, 4, ctypes.byref(st), ctypes.sizeof(st))
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
+# Start with Windows: the standard per-user "Run" registry value (no scripts, no admin)
+# ----------------------------------------------------------------------------
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def pythonw_exe():
+    exe = sys.executable
+    d, n = os.path.split(exe)
+    if n.lower() == "python.exe" and os.path.exists(os.path.join(d, "pythonw.exe")):
+        return os.path.join(d, "pythonw.exe")
+    return exe
+
+
+def startup_command():
+    if FROZEN:
+        return f'"{SCRIPT}" --startup'
+    return f'"{pythonw_exe()}" "{SCRIPT}" --startup'
+
+
+def startup_enabled():
+    if not IS_WIN:
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_startup(enable):
+    if not IS_WIN:
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError as e:
+        log(f"startup setting failed: {e}")
+
+
+def migrate_old_install():
+    """Bring tasks + screen time from the old FocusDesk folder, and remove its old shortcuts."""
+    if os.path.exists(DB_PATH):
+        return
+    home = os.path.expanduser("~")
+    for old in (os.path.join(home, "Downloads", "to do"), APP_DIR):
+        src = os.path.join(old, "focusdesk.db")
+        if not os.path.exists(src):
+            continue
+        try:
+            a = sqlite3.connect(src)
+            b = sqlite3.connect(DB_PATH)
+            a.backup(b)                                   # consistent copy, even with a -wal file
+            a.close()
+            b.close()
+            if os.path.exists(os.path.join(old, "config.json")):
+                shutil.copy2(os.path.join(old, "config.json"), CFG_PATH)
+            if os.path.isdir(os.path.join(old, "data")):
+                shutil.copytree(os.path.join(old, "data"), os.path.join(BASE, "data"), dirs_exist_ok=True)
+            log(f"migrated data from {old}")
+        except Exception:
+            log(traceback.format_exc())
+        break
+    if IS_WIN:
+        for p in (os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup",
+                               "FocusDesk.lnk"),
+                  os.path.join(os.path.expanduser("~"), "Desktop", "FocusDesk.lnk")):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+# ----------------------------------------------------------------------------
+# Sounds (generated once, played async by Windows - no CPU while silent)
+# ----------------------------------------------------------------------------
+def synth(path, notes, step, dur, vol=0.35):
+    sr = 22050
+    total = int(sr * (step * (len(notes) - 1) + dur)) + 2
+    buf = [0.0] * total
+    for k, f in enumerate(notes):
+        off = int(sr * step * k)
+        w = 2 * math.pi * f
+        for n in range(int(sr * dur)):
+            t = n / sr
+            env = math.exp(-t * 5.5) * min(1.0, t * 400)
+            buf[off + n] += env * (math.sin(w * t) + 0.22 * math.sin(2 * w * t))
+    peak = max(abs(v) for v in buf) or 1.0
+    data = array.array("h", (int(v / peak * vol * 32767) for v in buf))
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(data.tobytes())
+
+
+def ensure_sounds():
+    os.makedirs(SND_DIR, exist_ok=True)
+    specs = {
+        "chime": ([1046.5, 1318.5, 1568.0, 2093.0], 0.085, 0.9, 0.42),   # C-E-G-C  (dopamine)
+        "notify": ([880.0, 1318.5], 0.12, 0.6, 0.32),                     # soft two-tone
+        "ping": ([1318.5], 0.1, 0.45, 0.25),
+    }
+    for name, (notes, step, dur, vol) in specs.items():
+        p = os.path.join(SND_DIR, name + ".wav")
+        if not os.path.exists(p):
+            try:
+                synth(p, notes, step, dur, vol)
+            except Exception as e:
+                log(f"sound gen failed {name}: {e}")
+
+
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+DEFAULT_CFG = {
+    "x": None, "y": None, "w": 340, "h": 560,
+    "alpha": 0.94,
+    "idle_threshold": 90,        # seconds without input = away
+    "fullscreen_active": True,   # games/videos in fullscreen count as active
+    "hold_in_fullscreen": True,  # don't pop windows over a fullscreen game
+    "sound": True,
+    "pin_mode": "desktop",       # desktop | bottom | top
+    "pre_notify_min": 5,
+    "view": "tasks",
+    "startup": False,            # opt-in, asked on first start
+    "policy_accepted": 0,        # version of the privacy notice the user accepted
+    "auto_update": True,
+    "skip_version": "",
+    "hide_capture": False,       # hide every Task Master window from screen recorders / screenshots
+    "toast_pos": "br",           # tl tc tr bl bc br
+    "cal_view": "week",          # day week month schedule
+}
+
+
+def load_cfg():
+    cfg = dict(DEFAULT_CFG)
+    try:
+        with open(CFG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_cfg(cfg):
+    try:
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, CFG_PATH)
+    except Exception as e:
+        log(f"save cfg failed: {e}")
+
+
+# ----------------------------------------------------------------------------
+# Storage
+# ----------------------------------------------------------------------------
+class Store:
+    def __init__(self):
+        self.db = sqlite3.connect(DB_PATH)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            start_ts REAL NOT NULL, end_ts REAL NOT NULL,
+            done INTEGER DEFAULT 0, done_ts REAL,
+            n_pre INTEGER DEFAULT 0, n_start INTEGER DEFAULT 0, n_end INTEGER DEFAULT 0,
+            created REAL);
+        CREATE INDEX IF NOT EXISTS ix_tasks_start ON tasks(start_ts);
+        CREATE TABLE IF NOT EXISTS usage(
+            day TEXT, hour INTEGER, app TEXT, site TEXT, secs REAL,
+            PRIMARY KEY(day, hour, app, site));
+        CREATE TABLE IF NOT EXISTS daily(
+            day TEXT PRIMARY KEY, on_secs REAL DEFAULT 0, active_secs REAL DEFAULT 0,
+            first_ts REAL, last_ts REAL);
+        CREATE TABLE IF NOT EXISTS recurring(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            start_min INTEGER NOT NULL, dur_min INTEGER NOT NULL,
+            kind TEXT NOT NULL, mask INTEGER DEFAULT 0, mday INTEGER DEFAULT 1,
+            start_date TEXT NOT NULL, until_date TEXT, created REAL);
+        CREATE TABLE IF NOT EXISTS rec_skip(rec_id INTEGER, occ_date TEXT, PRIMARY KEY(rec_id, occ_date));
+        CREATE TABLE IF NOT EXISTS sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, app TEXT, site TEXT, title TEXT,
+            start_ts REAL, end_ts REAL);
+        CREATE INDEX IF NOT EXISTS ix_sess_day ON sessions(day, app);
+        CREATE TABLE IF NOT EXISTS app_runs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, app TEXT,
+            open_ts REAL, close_ts REAL, last_seen REAL);
+        CREATE INDEX IF NOT EXISTS ix_runs_day ON app_runs(day, app);
+        """)
+        for old, new in RENAMES.items():
+            self.db.execute("UPDATE usage SET secs=secs+COALESCE((SELECT u2.secs FROM usage u2 WHERE "
+                            "u2.day=usage.day AND u2.hour=usage.hour AND u2.app=? AND u2.site=usage.site),0) "
+                            "WHERE app=?", (old, new))
+            self.db.execute("DELETE FROM usage WHERE app=? AND EXISTS(SELECT 1 FROM usage u2 WHERE "
+                            "u2.day=usage.day AND u2.hour=usage.hour AND u2.app=? AND u2.site=usage.site)",
+                            (old, new))
+            self.db.execute("UPDATE usage SET app=? WHERE app=?", (new, old))
+            self.db.execute("UPDATE sessions SET app=? WHERE app=?", (new, old))
+            self.db.execute("UPDATE app_runs SET app=? WHERE app=?", (new, old))
+        # runs left open by a crash / shutdown: close them at the last time we saw them
+        self.db.execute("UPDATE app_runs SET close_ts=last_seen WHERE close_ts IS NULL")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
+        if "rec_id" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN rec_id INTEGER")
+            self.db.execute("ALTER TABLE tasks ADD COLUMN occ_date TEXT")
+        if "all_day" not in cols:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN all_day INTEGER DEFAULT 0")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
+        for col, ddl in (("gid", "TEXT"), ("gupdated", "TEXT"), ("dirty", "INTEGER DEFAULT 1"),
+                         ("lupdated", "REAL")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+        self.db.execute("CREATE TABLE IF NOT EXISTS gdeleted(gid TEXT PRIMARY KEY)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_tasks_gid ON tasks(gid)")
+        self.changed_at = time.time()
+        scols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
+        if "url" not in scols:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN url TEXT")
+        rcols = {r[1] for r in self.db.execute("PRAGMA table_info(recurring)")}
+        if "all_day" not in rcols:
+            self.db.execute("ALTER TABLE recurring ADD COLUMN all_day INTEGER DEFAULT 0")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_occ ON tasks(rec_id, occ_date) "
+                        "WHERE rec_id IS NOT NULL")
+        self.db.commit()
+
+    # tasks
+    # every local change marks the task "dirty" so Google sync pushes it
+    def _touch(self):
+        self.changed_at = time.time()
+
+    def _tombstone(self, where, args):
+        self.db.execute(f"INSERT OR IGNORE INTO gdeleted SELECT gid FROM tasks WHERE gid IS NOT NULL AND {where}",
+                        args)
+
+    def add_task(self, title, s, e, all_day=0):
+        self.db.execute("INSERT INTO tasks(title,start_ts,end_ts,created,all_day,dirty,lupdated) "
+                        "VALUES(?,?,?,?,?,1,?)", (title, s, e, time.time(), 1 if all_day else 0, time.time()))
+        self.db.commit()
+        self._touch()
+
+    def update_task(self, tid, title, s, e, all_day=0):
+        self.db.execute("UPDATE tasks SET title=?, start_ts=?, end_ts=?, all_day=?, n_pre=0, n_start=0, n_end=0, "
+                        "dirty=1, lupdated=? WHERE id=?", (title, s, e, 1 if all_day else 0, time.time(), tid))
+        self.db.commit()
+        self._touch()
+
+    def delete_task(self, tid):
+        self._tombstone("id=?", (tid,))
+        self.db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+        self.db.commit()
+        self._touch()
+
+    def set_done(self, tid, done):
+        self.db.execute("UPDATE tasks SET done=?, done_ts=?, dirty=1, lupdated=? WHERE id=?",
+                        (1 if done else 0, time.time() if done else None, time.time(), tid))
+        self.db.commit()
+        self._touch()
+
+    def mark(self, tid, **flags):
+        sets = ", ".join(f"{k}=?" for k in flags)
+        self.db.execute(f"UPDATE tasks SET {sets} WHERE id=?", (*flags.values(), tid))
+        self.db.commit()
+
+    def get_task(self, tid):
+        r = self.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        return dict(r) if r else None
+
+    def tasks_range(self, a, b):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM tasks WHERE start_ts>=? AND start_ts<? ORDER BY start_ts, id", (a, b))]
+
+    def tasks_to_notify(self, until):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM tasks WHERE done=0 AND (n_pre=0 OR n_start=0 OR n_end=0) AND start_ts<=? "
+            "AND COALESCE(all_day,0)=0",
+            (until,))]
+
+    def detach(self, tid):
+        self.db.execute("UPDATE tasks SET rec_id=NULL, occ_date=NULL WHERE id=?", (tid,))
+        self.db.commit()
+
+    # repeating tasks
+    def add_rule(self, title, start_min, dur_min, kind, mask, mday, start_date, all_day=0):
+        cur = self.db.execute(
+            "INSERT INTO recurring(title,start_min,dur_min,kind,mask,mday,start_date,created,all_day) "
+            "VALUES(?,?,?,?,?,?,?,?,?)", (title, start_min, dur_min, kind, mask, mday, start_date, time.time(),
+                                          1 if all_day else 0))
+        self.db.commit()
+        return cur.lastrowid
+
+    def update_rule(self, rid, **f):
+        sets = ", ".join(f"{k}=?" for k in f)
+        self.db.execute(f"UPDATE recurring SET {sets} WHERE id=?", (*f.values(), rid))
+        self.db.commit()
+
+    def get_rule(self, rid):
+        r = self.db.execute("SELECT * FROM recurring WHERE id=?", (rid,)).fetchone()
+        return dict(r) if r else None
+
+    def rules(self):
+        return [dict(r) for r in self.db.execute("SELECT * FROM recurring")]
+
+    def delete_rule(self, rid):
+        self.db.execute("DELETE FROM recurring WHERE id=?", (rid,))
+        self.db.execute("DELETE FROM rec_skip WHERE rec_id=?", (rid,))
+        self.db.commit()
+
+    def delete_future_occ(self, rid, from_date, keep_id=None):
+        args = (rid, from_date, keep_id or -1)
+        self._tombstone("rec_id=? AND occ_date>=? AND done=0 AND id!=?", args)
+        self.db.execute("DELETE FROM tasks WHERE rec_id=? AND occ_date>=? AND done=0 AND id!=?", args)
+        self.db.commit()
+        self._touch()
+
+    def add_skip(self, rid, d):
+        self.db.execute("INSERT OR IGNORE INTO rec_skip VALUES(?,?)", (rid, d))
+        self.db.commit()
+
+    def clear_skips(self, rid, from_date):
+        self.db.execute("DELETE FROM rec_skip WHERE rec_id=? AND occ_date>=?", (rid, from_date))
+        self.db.commit()
+
+    def generate(self, days=45):
+        """Create the real task rows for repeating tasks, from today up to `days` ahead."""
+        today = dt.date.today()
+        last = today + dt.timedelta(days=days)
+        skips = {(r[0], r[1]) for r in self.db.execute("SELECT rec_id, occ_date FROM rec_skip")}
+        rows = []
+        for r in self.rules():
+            d = max(dt.date.fromisoformat(r["start_date"]), today)
+            until = dt.date.fromisoformat(r["until_date"]) if r["until_date"] else None
+            while d <= last:
+                if until and d > until:
+                    break
+                hit = (d.day == r["mday"]) if r["kind"] == "monthly" else bool(r["mask"] >> d.weekday() & 1)
+                if hit and (r["id"], d.isoformat()) not in skips:
+                    st = dt.datetime(d.year, d.month, d.day) + dt.timedelta(minutes=r["start_min"])
+                    en = st + dt.timedelta(minutes=max(1, r["dur_min"]))
+                    rows.append((r["title"], st.timestamp(), en.timestamp(), time.time(), r["id"], d.isoformat(),
+                                 r.get("all_day") or 0))
+                d += dt.timedelta(days=1)
+        if rows:
+            cur = self.db.executemany("INSERT OR IGNORE INTO tasks(title,start_ts,end_ts,created,rec_id,occ_date,"
+                                      "all_day) VALUES(?,?,?,?,?,?,?)", rows)
+            self.db.commit()
+            if cur.rowcount:
+                self._touch()
+
+    # usage
+    def flush(self, usage, daily):
+        if usage:
+            self.db.executemany(
+                "INSERT INTO usage(day,hour,app,site,secs) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(day,hour,app,site) DO UPDATE SET secs=secs+excluded.secs",
+                [(k[0], k[1], k[2], k[3], v) for k, v in usage.items()])
+        if daily:
+            self.db.executemany(
+                "INSERT INTO daily(day,on_secs,active_secs,first_ts,last_ts) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(day) DO UPDATE SET on_secs=on_secs+excluded.on_secs, "
+                "active_secs=active_secs+excluded.active_secs, "
+                "first_ts=CASE WHEN first_ts IS NULL THEN excluded.first_ts "
+                "WHEN excluded.first_ts IS NULL THEN first_ts ELSE MIN(first_ts, excluded.first_ts) END, "
+                "last_ts=CASE WHEN last_ts IS NULL THEN excluded.last_ts "
+                "WHEN excluded.last_ts IS NULL THEN last_ts ELSE MAX(last_ts, excluded.last_ts) END",
+                [(d, v[0], v[1], v[2], v[3]) for d, v in daily.items()])
+        self.db.commit()
+
+    def day_row(self, day):
+        r = self.db.execute("SELECT * FROM daily WHERE day=?", (day,)).fetchone()
+        return dict(r) if r else {"on_secs": 0, "active_secs": 0, "first_ts": None, "last_ts": None}
+
+    def hourly(self, day):
+        out = [0.0] * 24
+        for r in self.db.execute("SELECT hour, SUM(secs) s FROM usage WHERE day=? GROUP BY hour", (day,)):
+            out[r["hour"]] = max(0.0, r["s"])
+        return out
+
+    def top_apps(self, day, n=500):
+        return [(r["app"], r["s"]) for r in self.db.execute(
+            "SELECT app, SUM(secs) s FROM usage WHERE day=? GROUP BY app HAVING s>=3 "
+            "ORDER BY s DESC LIMIT ?", (day, n))]
+
+    def top_sites(self, day, n=500):
+        return [(r["site"], r["s"]) for r in self.db.execute(
+            "SELECT site, SUM(secs) s FROM usage WHERE day=? AND site!='' GROUP BY site HAVING s>=3 "
+            "ORDER BY s DESC LIMIT ?", (day, n))]
+
+    def site_browsers(self, day, site):
+        return [(r["app"], r["s"]) for r in self.db.execute(
+            "SELECT app, SUM(secs) s FROM usage WHERE day=? AND site=? GROUP BY app ORDER BY s DESC",
+            (day, site))]
+
+    def sites_in_app(self, day, app):
+        return [(r["site"], r["s"]) for r in self.db.execute(
+            "SELECT site, SUM(secs) s FROM usage WHERE day=? AND app=? AND site!='' GROUP BY site "
+            "HAVING s>=3 ORDER BY s DESC", (day, app))]
+
+    def app_secs(self, day, app=None, site=None):
+        if site is not None:
+            r = self.db.execute("SELECT SUM(secs) FROM usage WHERE day=? AND site=?", (day, site)).fetchone()
+        else:
+            r = self.db.execute("SELECT SUM(secs) FROM usage WHERE day=? AND app=?", (day, app)).fetchone()
+        return max(0.0, r[0] or 0.0)
+
+    # sessions (when you actually used an app) and runs (when its window was open)
+    def add_session(self, app, site, title, s, e, url=None):
+        self.db.execute("INSERT INTO sessions(day,app,site,title,start_ts,end_ts,url) VALUES(?,?,?,?,?,?,?)",
+                        (dt.datetime.fromtimestamp(s).strftime("%Y-%m-%d"), app, site, title, s, e, url))
+        self.db.commit()
+
+    def sessions(self, day, app=None, site=None):
+        q, args = "SELECT * FROM sessions WHERE day=?", [day]
+        if app is not None:
+            q += " AND app=?"
+            args.append(app)
+        if site is not None:
+            q += " AND site=?"
+            args.append(site)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY start_ts", args)]
+
+    def sessions_days(self, d0, d1, apps):
+        q = ",".join("?" * len(apps))
+        return [dict(r) for r in self.db.execute(
+            f"SELECT * FROM sessions WHERE day>=? AND day<=? AND app IN ({q}) ORDER BY start_ts", (d0, d1, *apps))]
+
+    def app_hourly(self, day, app):
+        out = [0.0] * 24
+        for r in self.db.execute("SELECT hour, SUM(secs) s FROM usage WHERE day=? AND app=? GROUP BY hour",
+                                 (day, app)):
+            out[r["hour"]] = max(0.0, r["s"])
+        return out
+
+    def app_week(self, days, app):
+        res = {r["day"]: r["s"] for r in self.db.execute(
+            "SELECT day, SUM(secs) s FROM usage WHERE app=? AND day>=? GROUP BY day", (app, days[0]))}
+        return [max(0.0, res.get(d, 0.0)) for d in days]
+
+    def open_run(self, app, ts):
+        cur = self.db.execute("INSERT INTO app_runs(day,app,open_ts,last_seen) VALUES(?,?,?,?)",
+                              (dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), app, ts, ts))
+        self.db.commit()
+        return cur.lastrowid
+
+    def close_run(self, rid, ts):
+        self.db.execute("UPDATE app_runs SET close_ts=?, last_seen=? WHERE id=?", (ts, ts, rid))
+        self.db.commit()
+
+    def touch_runs(self, ids, ts):
+        if ids:
+            self.db.executemany("UPDATE app_runs SET last_seen=? WHERE id=?", [(ts, i) for i in ids])
+
+    def runs(self, day, app=None):
+        """Runs that touch `day` (opened that day, or still open from before)."""
+        a = date_ts(dt.date.fromisoformat(day))
+        q = "SELECT * FROM app_runs WHERE open_ts<? AND (close_ts IS NULL OR close_ts>=?)"
+        args = [a + 86400, a]
+        if app is not None:
+            q += " AND app=?"
+            args.append(app)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY open_ts", args)]
+
+    def week(self, days):
+        res = {r["day"]: r["active_secs"] for r in self.db.execute(
+            "SELECT day, active_secs FROM daily WHERE day>=?", (days[0],))}
+        return [max(0.0, res.get(d, 0.0)) for d in days]
+
+
+# ----------------------------------------------------------------------------
+# App / website naming
+# ----------------------------------------------------------------------------
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+            "opera_gx.exe", "vivaldi.exe", "arc.exe", "zen.exe"}
+APP_NAMES = {
+    "chrome.exe": "Chrome", "msedge.exe": "Edge", "firefox.exe": "Firefox", "brave.exe": "Brave",
+    "opera.exe": "Opera", "vivaldi.exe": "Vivaldi", "code.exe": "VS Code", "explorer.exe": "File Explorer",
+    "rdr2.exe": "Red Dead Redemption 2", "capcut.exe": "CapCut", "discord.exe": "Discord",
+    "telegram.exe": "Telegram", "whatsapp.exe": "WhatsApp", "spotify.exe": "Spotify", "vlc.exe": "VLC",
+    "notepad.exe": "Notepad", "winword.exe": "Word", "excel.exe": "Excel", "powerpnt.exe": "PowerPoint",
+    "obs64.exe": "OBS", "steam.exe": "Steam", "epicgameslauncher.exe": "Epic Games",
+    "windowsterminal.exe": "Terminal", "cmd.exe": "Command Prompt", "powershell.exe": "PowerShell",
+    "claude.exe": "Claude", "antigravity.exe": "Antigravity", "python.exe": "Python",
+    "pythonw.exe": "Python", "taskmgr.exe": "Task Manager", "photoshop.exe": "Photoshop",
+    "steamwebhelper.exe": "Steam", "winstore.app.exe": "Microsoft Store", "nvidia app.exe": "NVIDIA App",
+    "systemsettings.exe": "Settings", "mspaint.exe": "Paint", "helakuru.exe": "Helakuru",
+    "audacity.exe": "Audacity", "netmod.exe": "NetMod", "obs32.exe": "OBS", "effectcraft.exe": "EffectCraft",
+    "adobe desktop service.exe": "Adobe Creative Cloud", "creative cloud.exe": "Adobe Creative Cloud",
+    "searchhost.exe": "Windows Search", "startmenuexperiencehost.exe": "Start menu",
+    "msedgewebview2.exe": "Edge WebView", "atlas.exe": "Atlas",
+    "shellexperiencehost.exe": "Windows (Start / notifications)", "lightshot.exe": "Lightshot",
+}
+# names recorded by older versions -> proper names
+RENAMES = {"Steamwebhelper": "Steam", "Winstore.App": "Microsoft Store",
+           "Shellexperiencehost": "Windows (Start / notifications)", "Searchhost": "Windows Search",
+           "Startmenuexperiencehost": "Start menu", "Nvidia App": "NVIDIA App", "Mspaint": "Paint"}
+LOCK_EXES = {"lockapp.exe", "logonui.exe"}
+BROWSER_NAMES = {APP_NAMES[b] for b in BROWSERS if b in APP_NAMES} | {"Opera GX", "Arc", "Zen"}
+# windows that are part of Windows itself, not "apps you opened"
+SHELL_EXES = {"textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+              "nvidia overlay.exe", "lockapp.exe", "logonui.exe", "shellhost.exe", "widgets.exe",
+              "systemsettingsbroker.exe", "gamebar.exe", "gamebarftserver.exe"}
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"}
+
+
+def visible_apps():
+    """Names of the apps that currently have a real window open (taskbar-style list)."""
+    if not IS_WIN:
+        return set()
+    out = set()
+    my = os.getpid()
+
+    def cb(hwnd, lp):
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):     # hidden / owned popup
+                return True
+            if user32.GetWindowLongW(hwnd, -20) & 0x80:                           # WS_EX_TOOLWINDOW
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if not n or class_name(hwnd) in SHELL_CLASSES:
+                return True
+            if dwmapi:
+                cl = ctypes.c_int(0)
+                if dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 14, ctypes.byref(cl), 4) == 0 and cl.value:
+                    return True                                                    # cloaked (suspended UWP)
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == my:
+                return True
+            exe = exe_of(pid.value)
+            if not exe or exe in SHELL_EXES:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            out.add(classify(exe, buf.value, pid.value)[0])
+        except Exception:
+            pass
+        return True
+    user32.EnumWindows(ENUMPROC(cb), 0)
+    return out
+
+
+KNOWN_SITES = {k.lower(): k for k in (
+    "YouTube", "YouTube Music", "Gmail", "Google Calendar", "Google Drive", "Google Docs", "Google Sheets",
+    "Google Slides", "Google Search", "Google Maps", "Google Photos", "Gemini", "Facebook", "Messenger",
+    "Instagram", "WhatsApp", "ChatGPT", "Claude", "GitHub", "Netflix", "Reddit", "X", "Twitter", "LinkedIn",
+    "Stack Overflow", "Wikipedia", "Amazon", "TikTok", "Discord", "Spotify", "Notion", "Canva", "Twitch",
+    "Telegram", "Telegram Web", "Outlook", "Microsoft Teams", "Daraz", "Hiru News", "Ada Derana", "Fiverr",
+    "Upwork", "Coursera", "Udemy", "Kaggle", "Hugging Face", "Google AI Studio", "Google Flow", "Pinterest")}
+
+
+def page_title(title, exe=""):
+    """Window title without the browser name / profile / '(3)' counters = the page's own title."""
+    t = re.sub(r"\s+[-\u2014\u2013]\s+(Google Chrome|Mozilla Firefox|Microsoft\W*Edge|Brave|Opera|Vivaldi)\s*$",
+               "", title or "")
+    t = re.sub(r"\s+[-\u2014\u2013]\s+(Personal|Work|Profile \d+|InPrivate)\s*$", "", t)
+    t = re.sub(r"\s+and \d+ more pages?\s*$", "", t)
+    return re.sub(r"^\(\d+\+?\)\s*", "", t).strip()
+
+
+def _norm_title(t):
+    return re.sub(r"^\(\d+\+?\)\s*", "", (t or "")).strip().lower()
+
+
+class UrlBook:
+    """Finds the web address of a page from its title, using the browsers' own history files on this PC.
+    Read at most every few minutes, read-only, no extension needed."""
+    CHROMIUM = [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data", r"BraveSoftware\Brave-Browser\User Data",
+                r"Vivaldi\User Data", r"Chromium\User Data"]
+
+    def __init__(self):
+        self.map = {}
+        self.last = 0.0
+
+    def _query(self, path, sql, args):
+        try:
+            uri = pathlib.Path(path).as_uri() + "?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=1)
+            try:
+                return con.execute(sql, args).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            pass
+        try:                                         # file locked by the browser: read a temp copy
+            tmp = os.path.join(tempfile.gettempdir(), "taskmaster_hist.tmp")
+            shutil.copy2(path, tmp)
+            con = sqlite3.connect(tmp)
+            try:
+                return con.execute(sql, args).fetchall()
+            finally:
+                con.close()
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        except Exception:
+            return []
+
+    def refresh(self, min_gap=300):
+        if time.time() - self.last < min_gap:
+            return
+        self.last = time.time()
+        found = []
+        local = os.environ.get("LOCALAPPDATA", "")
+        roam = os.environ.get("APPDATA", "")
+        since_webkit = int((time.time() - 3 * 86400 + 11644473600) * 1e6)
+        paths = []
+        for root in self.CHROMIUM:
+            paths += glob.glob(os.path.join(local, *root.split("\\"), "*", "History"))
+        paths += glob.glob(os.path.join(roam, r"Opera Software", "*", "History"))
+        for pth in paths:
+            for url, title, lv in self._query(
+                    pth, "SELECT url, title, last_visit_time FROM urls WHERE last_visit_time>? "
+                         "ORDER BY last_visit_time DESC LIMIT 4000", (since_webkit,)):
+                found.append((lv / 1e6 - 11644473600, title, url))
+        since_ff = int((time.time() - 3 * 86400) * 1e6)
+        for pth in glob.glob(os.path.join(roam, "Mozilla", "Firefox", "Profiles", "*", "places.sqlite")):
+            for url, title, lv in self._query(
+                    pth, "SELECT url, title, last_visit_date FROM moz_places WHERE last_visit_date>? "
+                         "ORDER BY last_visit_date DESC LIMIT 4000", (since_ff,)):
+                found.append(((lv or 0) / 1e6, title, url))
+        found.sort()                                  # newest wins
+        m = {}
+        for ts, title, url in found:
+            k = _norm_title(title)
+            if k and k not in ("new tab", "untitled"):
+                m[k] = url
+        if m:
+            self.map = m
+
+    def lookup(self, page):
+        k = _norm_title(page)
+        if not k:
+            return None
+        url = self.map.get(k)
+        if url is None and k not in ("new tab", "untitled", "new private tab"):
+            self.refresh(min_gap=180)                # unknown page: re-read history, at most every 3 min
+            url = self.map.get(k)
+        return url
+
+
+SLD = {"co", "com", "ac", "gov", "org", "net", "edu", "ltd", "sch", "nic", "or", "ne", "go"}
+
+
+def url_parts(url):
+    """-> (domain, host). e.g. https://calendar.google.com/x -> ('google.com', 'calendar.google.com')"""
+    try:
+        p = urlparse(url)
+    except Exception:
+        return None, None
+    if p.scheme in ("chrome", "edge", "about", "brave", "vivaldi", "opera", "chrome-extension", "moz-extension"):
+        return "Browser pages", f"{p.scheme}://{p.netloc}"
+    if p.scheme == "file":
+        return "Files on this PC", "file"
+    host = (p.hostname or "").lower()
+    if not host:
+        return None, None
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host) or host == "localhost":
+        return host, host
+    lab = host.split(".")
+    if len(lab) >= 3 and lab[-2] in SLD and len(lab[-1]) == 2:
+        dom = ".".join(lab[-3:])
+    else:
+        dom = ".".join(lab[-2:])
+    return dom, host
+
+
+def site_from_title(title, exe=""):
+    t = re.sub(r"\s+[-\u2014\u2013]\s+(Google Chrome|Mozilla Firefox|Microsoft\W*Edge|Brave|Opera|Vivaldi)\s*$",
+               "", title or "")
+    if exe == "msedge.exe":
+        t = re.sub(r"\s+[-\u2014\u2013]\s+(Personal|Work|Profile \d+|InPrivate)\s*$", "", t)
+    t = re.sub(r"\s+and \d+ more pages?\s*$", "", t)
+    t = re.sub(r"^\(\d+\+?\)\s*", "", t).strip()
+    if not t or t.lower() in ("new tab", "start page", "untitled", "new private tab"):
+        return "New tab"
+    parts = [p.strip() for p in re.split(r"\s+[-\u2014\u2013|\u00b7]\s+", t) if p.strip()]
+    known = [p for p in parts if p.lower() in KNOWN_SITES]
+    if known:
+        return KNOWN_SITES[known[-1].lower()]
+    site = (parts[-1] if parts else t).strip()
+    return site[:40] + "\u2026" if len(site) > 40 else site
+
+
+def classify(exe, title, pid):
+    if pid == os.getpid():
+        return APP_NAME, ""
+    if exe == "applicationframehost.exe":  # UWP apps (Settings, Photos, ...)
+        name = (title or "").split(" - ")[-1].strip() or "Windows app"
+        return name[:40], ""
+    name = APP_NAMES.get(exe)
+    if not name:
+        stem = exe[:-4] if exe.endswith(".exe") else (exe or "Unknown")
+        name = stem.replace("_", " ").replace("-", " ").title() or "Unknown"
+    site = site_from_title(title, exe) if exe in BROWSERS else ""
+    return name, site
+
+
+# ----------------------------------------------------------------------------
+# Tracker - one cheap sample every 2 s
+# ----------------------------------------------------------------------------
+class Tracker:
+    def __init__(self, app):
+        self.app = app
+        self.usage = {}
+        self.daily = {}
+        self.pending = []      # time during a "maybe away" stretch
+        self.last = time.monotonic()
+        self.fullscreen = False
+        self.cur = None        # current usage session [app, site, title, start, last]
+        self.runs = {}         # app name -> app_runs id (window currently open)
+        self.n = 0
+
+    def _u(self, key, v):
+        self.usage[key] = self.usage.get(key, 0.0) + v
+
+    def _d(self, day, on=0.0, act=0.0, ts=None):
+        d = self.daily.setdefault(day, [0.0, 0.0, None, None])
+        d[0] += on
+        d[1] += act
+        if ts:
+            d[2] = ts if d[2] is None else min(d[2], ts)
+            d[3] = ts if d[3] is None else max(d[3], ts)
+
+    def _discard_pending(self):
+        # You walked away: the seconds between your last input and now were not real use.
+        for key, v in self.pending:
+            self._u(key, -v)
+            self._d(key[0], act=-v)
+        self.pending.clear()
+
+    def _end_session(self, end):
+        c = self.cur
+        self.cur = None
+        if not c:
+            return
+        e = max(c[3], min(c[4], end))
+        if e - c[3] >= 2:
+            try:
+                url = None
+                if c[0] in BROWSER_NAMES:
+                    url = self.app.urlbook.lookup(page_title(c[2]))
+                self.app.store.add_session(c[0], c[1], c[2], c[3], e, url)
+            except Exception as ex:
+                log(f"session save failed: {ex}")
+
+    def _session(self, name, site, title, now_ts, delta):
+        c = self.cur
+        same_page = name not in BROWSER_NAMES or page_title(c[2] if c else "") == page_title(title or "")
+        if c and c[0] == name and c[1] == site and same_page and now_ts - c[4] <= 10:
+            c[4] = now_ts
+            if title:
+                c[2] = title[:200]
+            return
+        if c:
+            self._end_session(c[4])
+        self.cur = [name, site, (title or "")[:200], now_ts - delta, now_ts]
+
+    def scan_runs(self):
+        """Which apps have a window open right now -> log opened / closed times."""
+        now_ts = time.time()
+        try:
+            names = visible_apps()
+        except Exception:
+            log(traceback.format_exc())
+            return
+        st = self.app.store
+        for name in names - set(self.runs):
+            self.runs[name] = st.open_run(name, now_ts)
+        for name in set(self.runs) - names:
+            st.close_run(self.runs.pop(name), now_ts)
+
+    def close_all(self):
+        self._end_session(time.time())
+        now_ts = time.time()
+        for name, rid in list(self.runs.items()):
+            self.app.store.close_run(rid, now_ts)
+        self.runs.clear()
+
+    def tick(self):
+        now = time.monotonic()
+        delta, self.last = now - self.last, now
+        self.n += 1
+        if self.n % 5 == 1:                    # every 10 s: open/closed apps
+            self.scan_runs()
+        if delta <= 0 or delta > 15:          # sleep / hibernate gap -> ignore
+            self._end_session(time.time() - delta)
+            return
+        hwnd, exe, title, pid = foreground()
+        idle = idle_seconds()
+        fs = is_fullscreen(hwnd)
+        self.fullscreen = fs
+        now_ts = time.time()
+        d = dt.datetime.now()
+        day = d.strftime("%Y-%m-%d")
+        self._d(day, on=delta)
+        if not hwnd or exe in LOCK_EXES:
+            self._discard_pending()
+            self._end_session(now_ts - idle)
+            return
+        media = fs and self.app.cfg.get("fullscreen_active", True)
+        if idle >= self.app.cfg.get("idle_threshold", 90) and not media:
+            self._discard_pending()
+            self._end_session(now_ts - idle)     # session really ended at your last input
+            return
+        name, site = classify(exe, title, pid)
+        key = (day, d.hour, name, site)
+        self._u(key, delta)
+        self._d(day, act=delta, ts=now_ts)
+        self._session(name, site, title, now_ts, delta)
+        if idle > 5 and not media:
+            self.pending.append((key, delta))
+        else:
+            self.pending.clear()
+
+    def flush(self):
+        try:
+            self.app.store.touch_runs(list(self.runs.values()), time.time())
+        except Exception:
+            pass
+        if not self.usage and not self.daily:
+            self.app.store.db.commit()
+            return
+        try:
+            self.app.store.flush(self.usage, self.daily)
+            self.usage, self.daily = {}, {}
+        except Exception as e:
+            log(f"flush failed: {e}")
+
+    def unflushed_active(self, day):
+        return self.daily.get(day, [0, 0])[1]
+
+
+# ----------------------------------------------------------------------------
+# Theme
+# ----------------------------------------------------------------------------
+KEY = "#010203"
+BG = "#121418"
+SURF = "#1b1e24"
+SURF2 = "#242830"
+HOVER = "#2b303a"
+BORDER = "#2c313a"
+TXT = "#eceff4"
+SUB = "#8e97a6"
+DIM = "#5c6371"
+GREEN = "#22c55e"
+BLUE = "#4f8cff"
+RED = "#f05252"
+AMBER = "#f5a524"
+NV = "#76b900"
+PURPLE = "#8b5cf6"
+PALETTE = [BLUE, PURPLE, GREEN, AMBER, "#ec4899", "#14b8a6", "#f97316"]
+
+F = {}
+ICON_FONT = None
+GLYPH = {"add": "\uE710", "cal": "\uE787", "clock": "\uE916", "list": "\uE8FD", "more": "\uE712",
+         "settings": "\uE713", "delete": "\uE74D", "check": "\uE73E", "left": "\uE76B",
+         "right": "\uE76C", "close": "\uE8BB", "ring": "\uEA8F", "play": "\uE768", "edit": "\uE70F",
+         "repeat": "\uE8EE"}
+FALLBACK = {"add": "+", "cal": "\u25a6", "clock": "\u25f7", "list": "\u2261", "more": "\u22ef",
+            "settings": "\u2699", "delete": "\u2715", "check": "\u2713", "left": "\u2039",
+            "right": "\u203a", "close": "\u2715", "ring": "\u25cf", "play": "\u25b6", "edit": "\u270e",
+            "repeat": "\u21bb"}
+
+
+def G(name):
+    return GLYPH[name] if ICON_FONT else FALLBACK[name]
+
+
+def init_fonts(root):
+    global ICON_FONT
+    fams = set(tkfont.families(root))
+    ui = "Segoe UI" if "Segoe UI" in fams else "TkDefaultFont"
+    semi = "Segoe UI Semibold" if "Segoe UI Semibold" in fams else ui
+    for cand in ("Segoe Fluent Icons", "Segoe MDL2 Assets"):
+        if cand in fams:
+            ICON_FONT = cand
+            break
+    icon = ICON_FONT or ui
+    F.update({
+        "h1": (semi, 15), "big": (semi, 26), "body": (ui, 10), "semi": (semi, 10),
+        "small": (ui, 9), "small_b": (semi, 9), "tiny": (ui, 8), "tiny_b": (semi, 8),
+        "strike": (ui, 10, "overstrike"), "input": (ui, 11),
+        "icon": (icon, 11), "icon_s": (icon, 9), "icon_l": (icon, 16), "toast": (semi, 13),
+    })
+
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+def fmt_dur(s):
+    s = int(max(0, s))
+    h, m = divmod(s // 60, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m"
+    return f"{s}s" if s else "0m"
+
+
+def fmt_left(s):
+    m = int(max(0, s) // 60)
+    if m < 60:
+        return f"{max(m, 1)}m"
+    if m < 1440:
+        h, mm = divmod(m, 60)
+        return f"{h}h {mm}m" if mm else f"{h}h"
+    return f"{m // 1440}d"
+
+
+def fmt_time(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%I:%M %p").lstrip("0")
+
+
+def fmt_time_s(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%I:%M:%S %p").lstrip("0")
+
+
+def fmt_dur_s(s):
+    s = int(max(0, s))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {sec}s" if sec else f"{m}m"
+    return f"{sec}s"
+
+
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else None
+
+
+def date_ts(d):
+    return dt.datetime(d.year, d.month, d.day).timestamp()
+
+
+def parse_time(s):
+    s = (s or "").strip().lower().replace(" ", "")
+    m = re.match(r"^(\d{1,2})(?:[:.](\d{2}))?(am|pm|a|p)?$", s)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if ap.startswith("p") else 0)
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None
+    return h, mi
+
+
+DAYN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def ordinal(n):
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def describe_rule(kind, mask, mday, short=False):
+    if kind == "monthly":
+        return "Monthly" if short else f"every month on the {ordinal(mday)}"
+    if mask == 127:
+        return "Daily" if short else "every day"
+    if mask == 31:
+        return "Weekdays" if short else "every weekday (Mon \u2013 Fri)"
+    if mask == 96:
+        return "Weekends" if short else "every Saturday and Sunday"
+    days = [DAYN[i] for i in range(7) if mask >> i & 1]
+    if short:
+        return f"Every {days[0]}" if len(days) == 1 else " ".join(x[:2] for x in days)
+    return "every " + ", ".join(days)
+
+
+def round_rect(c, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return c.create_polygon(pts, smooth=True, **kw)
+
+
+# ---------------------------------------------------------------------------
+# Smooth (antialiased) shapes. Tk on Windows draws circles/rounded corners with jagged
+# edges, so round things are rendered once into small images and cached.
+# Only the curved edge pixels are calculated -> a few ms the first time, free after that.
+# ---------------------------------------------------------------------------
+_AA = {}
+
+
+def _rgb(c):
+    c = c.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def _seg_dist(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy or 1)))
+    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+
+
+def aa_shape(w, h, r, fill, bg, ring=None, ring_w=0.0, check=False, knob=None):
+    """Antialiased rounded rectangle (r = h/2 gives a pill, w = h and r = w/2 a circle).
+    fill: colour or None, ring: outline colour, check: white tick inside, knob: (cx, radius, colour)."""
+    w, h = max(1, int(w)), max(1, int(h))
+    r = max(0.0, min(float(r), w / 2, h / 2))
+    key = (w, h, round(r, 1), fill, bg, ring, ring_w, check, knob)
+    img = _AA.get(key)
+    if img is not None:
+        return img
+    B = _rgb(bg)
+    Fc = _rgb(fill) if fill else B
+    Rc = _rgb(ring) if ring else None
+    K = (_rgb(knob[2]), knob[0], knob[1]) if knob else None
+    hexs = "#%02x%02x%02x"
+    inner = hexs % Fc
+    hw, hh = w / 2, h / 2
+    seg = [(0.28 * w, 0.53 * h), (0.44 * w, 0.68 * h), (0.73 * w, 0.37 * h)] if check else None
+    cw = max(1.6, w * 0.1)
+    full = check or knob is not None
+    lo_x, hi_x = r + 1, w - r - 1
+    lo_y, hi_y = ring_w + 1.5, h - ring_w - 1.5
+    rows = []
+    for y in range(h):
+        py = y + 0.5
+        row = []
+        mid_y = lo_y <= py <= hi_y
+        for x in range(w):
+            px = x + 0.5
+            if not full and mid_y and lo_x <= px <= hi_x:
+                row.append(inner)
+                continue
+            qx = abs(px - hw) - (hw - r)
+            qy = abs(py - hh) - (hh - r)
+            d = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+            c0, c1, c2 = B
+            cov = min(1.0, max(0.0, 0.5 - d))
+            if fill and cov > 0:
+                c0, c1, c2 = c0 + (Fc[0] - c0) * cov, c1 + (Fc[1] - c1) * cov, c2 + (Fc[2] - c2) * cov
+            if Rc and ring_w:
+                cr = cov - min(1.0, max(0.0, 0.5 - (d + ring_w)))
+                if cr > 0:
+                    c0, c1, c2 = c0 + (Rc[0] - c0) * cr, c1 + (Rc[1] - c1) * cr, c2 + (Rc[2] - c2) * cr
+            if seg:
+                dd = min(_seg_dist(px, py, *seg[0], *seg[1]), _seg_dist(px, py, *seg[1], *seg[2]))
+                cc = min(1.0, max(0.0, cw / 2 + 0.5 - dd)) * cov
+                if cc > 0:
+                    c0, c1, c2 = c0 + (255 - c0) * cc, c1 + (255 - c1) * cc, c2 + (255 - c2) * cc
+            if K:
+                kc = min(1.0, max(0.0, K[2] + 0.5 - math.hypot(px - K[1], py - hh)))
+                if kc > 0:
+                    c0, c1, c2 = c0 + (K[0][0] - c0) * kc, c1 + (K[0][1] - c1) * kc, c2 + (K[0][2] - c2) * kc
+            row.append(hexs % (int(c0 + 0.5), int(c1 + 0.5), int(c2 + 0.5)))
+        rows.append("{" + " ".join(row) + "}")
+    img = tk.PhotoImage(width=w, height=h)
+    img.put(" ".join(rows))
+    _AA[key] = img
+    return img
+
+
+def pillify(lbl, fill, hover, fg_hover=None, radius=None, stretch=False):
+    """Turn a flat Label button into a smooth rounded button with a hover state."""
+    font = tkfont.Font(font=lbl["font"])
+    text = lbl["text"]
+    padx, pady = int(float(str(lbl["padx"]))), int(float(str(lbl["pady"])))
+    w = font.measure(text) + 2 * padx
+    h = font.metrics("linespace") + 2 * pady
+    bgp = lbl.master["bg"]
+    rad = h / 2 if radius is None else radius
+    fg0 = lbl["fg"]
+    st = {"w": w, "hot": False}
+
+    def img():
+        return aa_shape(st["w"], h, rad, hover if st["hot"] else fill, bgp)
+    lbl.config(image=img(), compound="center", bg=bgp, activebackground=bgp, padx=0, pady=0, bd=0,
+               highlightthickness=0)
+
+    def on(e):
+        st["hot"] = True
+        lbl.config(image=img(), **({"fg": fg_hover} if fg_hover else {}))
+
+    def off(e):
+        st["hot"] = False
+        lbl.config(image=img(), fg=getattr(lbl, "base_fg", fg0))
+    lbl.bind("<Enter>", on)
+    lbl.bind("<Leave>", off)
+    if stretch:
+        def conf(e):
+            if abs(e.width - st["w"]) > 1:
+                st["w"] = e.width
+                lbl.config(image=img(), width=1)
+        lbl.bind("<Configure>", conf)
+    lbl._pill = (st, img)
+    return lbl
+
+
+def rounded_entry(parent, app, width_px, bg, **kw):
+    """Text box with smooth rounded corners: an Entry sitting on a rounded image."""
+    S = app.S
+    font = tkfont.Font(font=kw.get("font", F["input"]))
+    h = font.metrics("linespace") + S(16)
+    holder = tk.Label(parent, image=aa_shape(width_px, h, S(8), SURF2, bg), bg=bg, bd=0)
+    e = tk.Entry(holder, bg=SURF2, fg=TXT, insertbackground=TXT, relief="flat", bd=0, highlightthickness=0, **kw)
+    e.place(x=S(10), y=S(8), width=width_px - S(20), height=h - S(16))
+    holder.bind("<Button-1>", lambda ev: e.focus_set())
+    return holder, e
+
+
+def hover_label(lbl, bg, hover, fg=None, fg_hover=None):
+    def on(e):
+        lbl.config(bg=hover, **({"fg": fg_hover} if fg_hover else {}))
+
+    def off(e):
+        lbl.config(bg=bg, **({"fg": fg} if fg else {}))
+    lbl.bind("<Enter>", on)
+    lbl.bind("<Leave>", off)
+
+
+class ScrollArea(tk.Frame):
+    """Scrollable area: keyboard Up / Down / Page Up / Page Down."""
+
+    def __init__(self, parent, bg, step=20):
+        super().__init__(parent, bg=bg)
+        self.c = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, yscrollincrement=step)
+        self.c.pack(fill="both", expand=True)
+        self.inner = tk.Frame(self.c, bg=bg)
+        self.win = self.c.create_window(0, 0, anchor="nw", window=self.inner)
+        self.inner.bind("<Configure>", lambda e: self.c.configure(scrollregion=self.c.bbox("all")))
+        self.c.bind("<Configure>", lambda e: self.c.itemconfigure(self.win, width=e.width))
+        self.c._scrollarea = self
+        self.inner._scrollarea = self
+        self._ensure_global_wheel()
+
+    def _ensure_global_wheel(self):
+        root = self.winfo_toplevel()._root()
+        if getattr(root, "_wheel_bound", False):
+            return
+        root._wheel_bound = True
+
+        def on_wheel(e):
+            # scroll whatever scroll area is under the mouse (not just the focused widget)
+            try:
+                w = root.winfo_containing(e.x_root, e.y_root)
+            except (KeyError, tk.TclError):
+                w = None
+            w = w or e.widget
+            while w is not None:
+                sa = getattr(w, "_scrollarea", None)
+                if sa is not None:
+                    sa._wheel(e)
+                    return "break"
+                w = getattr(w, "master", None)
+        root.bind_all("<MouseWheel>", on_wheel)
+
+        def on_key(e):
+            if isinstance(e.widget, tk.Entry):
+                return None                                   # typing in a text box
+            try:
+                w = root.winfo_containing(*root.winfo_pointerxy())
+            except (KeyError, tk.TclError):
+                w = None
+            # no list under the mouse -> scroll the main list of the focused window
+            if w is None or not _find_sa(w):
+                w = _first_sa(e.widget.winfo_toplevel())
+            sa = _find_sa(w) if w is not None else None
+            if sa is not None:
+                sa.key_scroll(e.keysym)
+                return "break"
+        for k in ("<Up>", "<Down>", "<Prior>", "<Next>"):
+            root.bind_all(k, on_key)
+        root.bind_all("<Button-4>", lambda e: on_wheel(_FakeWheel(e, 120)))   # Linux
+        root.bind_all("<Button-5>", lambda e: on_wheel(_FakeWheel(e, -120)))
+
+    def key_scroll(self, what):
+        if self.inner.winfo_reqheight() <= self.c.winfo_height():
+            return
+        if what in ("Up", "Down"):
+            self.c.yview_scroll(-2 if what == "Up" else 2, "units")
+        elif what in ("Prior", "Next"):
+            self.c.yview_scroll(-1 if what == "Prior" else 1, "pages")
+
+    def _wheel(self, e):
+        if self.inner.winfo_reqheight() > self.c.winfo_height():
+            step = -1 if e.delta > 0 else 1
+            self.c.yview_scroll(step * max(1, abs(int(e.delta / 120))) * 2, "units")
+
+    def bind_tree(self, w=None):
+        pass   # wheel is handled globally now
+
+    def clear(self):
+        """Start building new content in a hidden frame; the old one stays on screen until commit()
+        swaps them in one step (no blink, scroll position kept)."""
+        if getattr(self, "_old", None) is not None:          # an unfinished build: drop it
+            self.inner.destroy()
+            self.inner = self._old
+        self._old = self.inner
+        self._y = self.c.yview()[0]
+        self.inner = tk.Frame(self.c, bg=self.c["bg"])
+        self.inner._scrollarea = self
+
+    def commit(self):
+        old = getattr(self, "_old", None)
+        if old is None:
+            return
+        self._old = None
+        new = self.inner
+        new.update_idletasks()
+        self.c.itemconfigure(self.win, window=new)
+        new.bind("<Configure>", lambda e: self.c.configure(scrollregion=self.c.bbox("all")))
+        old.destroy()
+        self.c.configure(scrollregion=(0, 0, self.c.winfo_width(), new.winfo_reqheight()))
+        self.c.yview_moveto(self._y)
+
+
+def _find_sa(w):
+    while w is not None:
+        sa = getattr(w, "_scrollarea", None)
+        if sa is not None:
+            return sa
+        w = getattr(w, "master", None)
+    return None
+
+
+def _first_sa(top):
+    stack = [top]
+    while stack:
+        w = stack.pop(0)
+        if getattr(w, "_scrollarea", None) is not None and isinstance(w, tk.Canvas) and w.winfo_ismapped():
+            return w
+        stack.extend(w.winfo_children())
+    return None
+
+
+class CanvasScroll:
+    """Lets the keyboard / wheel scroll a plain canvas (used by the calendar's hour grid)."""
+
+    def __init__(self, c):
+        self.c = c
+        c._scrollarea = self
+
+    def key_scroll(self, what):
+        if what in ("Up", "Down"):
+            self.c.yview_scroll(-2 if what == "Up" else 2, "units")
+        elif what in ("Prior", "Next"):
+            self.c.yview_scroll(-1 if what == "Prior" else 1, "pages")
+
+    def _wheel(self, e):
+        self.c.yview_scroll((-1 if e.delta > 0 else 1) * 2, "units")
+
+
+class _FakeWheel:
+    def __init__(self, e, delta):
+        self.widget, self.x_root, self.y_root, self.delta = e.widget, e.x_root, e.y_root, delta
+
+
+class Toggle(tk.Canvas):
+    def __init__(self, parent, app, value, command, bg):
+        self.app = app
+        self.w, self.h = app.S(38), app.S(20)
+        super().__init__(parent, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2")
+        self.v, self.cmd = bool(value), command
+        self.draw()
+        self.bind("<Button-1>", self.flip)
+
+    def draw(self):
+        self.delete("all")
+        w, h = self.w, self.h
+        r = h / 2
+        col = GREEN if self.v else "#3a3f4a"
+        x = w - r if self.v else r
+        im = aa_shape(w, h, r, col, self["bg"], knob=(x, r - self.app.S(3), "#ffffff"))
+        self.create_image(0, 0, image=im, anchor="nw")
+
+    def flip(self, e=None):
+        self.v = not self.v
+        self.draw()
+        self.cmd(self.v)
+
+
+def chips(parent, app, options, current, on_pick, bg):
+    """options: list of (value, label). Returns frame."""
+    f = tk.Frame(parent, bg=bg)
+    labels = {}
+    font = tkfont.Font(font=F["small_b"])
+    h = font.metrics("linespace") + 2 * app.S(5)
+    padx = app.S(11)
+    state = {"sel": current}
+
+    def img(v, hot):
+        w = font.measure(labels[v]._text) + 2 * padx
+        sel = v == state["sel"]
+        return aa_shape(w, h, h / 2, BLUE if sel else (HOVER if hot else SURF2), bg)
+
+    def paint(sel):
+        state["sel"] = sel
+        for v, l in labels.items():
+            l.config(image=img(v, False), fg="white" if v == sel else TXT)
+
+    def pick(v):
+        paint(v)
+        on_pick(v)
+    for v, text in options:
+        l = tk.Label(f, text=text, font=F["small_b"], compound="center", bg=bg, bd=0, padx=0, pady=0,
+                     cursor="hand2", highlightthickness=0)
+        l._text = text
+        l.pack(side="left", padx=(0, app.S(4)))
+        l.bind("<Button-1>", lambda e, v=v: pick(v))
+        l.bind("<Enter>", lambda e, v=v: labels[v].config(image=img(v, True)))
+        l.bind("<Leave>", lambda e, v=v: labels[v].config(image=img(v, False)))
+        labels[v] = l
+    paint(current)
+    f.paint = paint
+    return f
+
+
+# ----------------------------------------------------------------------------
+# Notifications (NVIDIA-style slide-in, bottom right)
+# ----------------------------------------------------------------------------
+class Notifier:
+    """NVIDIA-style pop-up. header = small coloured line, title = task name (big), msg = details."""
+
+    def __init__(self, app):
+        self.app = app
+        self.queue = []
+        self.slots = []
+
+    def notify(self, header, title, msg="", color=NV, icon="ring", sound=True):
+        if sound:
+            self.app.play("notify")
+        if self.app.tracker.fullscreen and self.app.cfg.get("hold_in_fullscreen", True):
+            self.queue.append((header, title, msg, color, icon))   # don't kick you out of a game
+            return
+        self._show(header, title, msg, color, icon)
+
+    def pump(self):
+        if self.queue and not self.app.tracker.fullscreen:
+            items, self.queue = self.queue[:3], self.queue[3:]
+            for it in items:
+                self._show(*it)
+
+    def _show(self, header, title, msg, color, icon):
+        app, S = self.app, self.app.S
+        t = tk.Toplevel(app.root)
+        t.overrideredirect(True)
+        t.attributes("-topmost", True)
+        try:
+            t.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        W = S(380)
+        bgc = "#1a1c20"
+        outer = tk.Frame(t, bg=bgc if WIN11 else BORDER)
+        outer.pack(fill="both", expand=True)
+        f = tk.Frame(outer, bg=bgc)
+        f.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Frame(f, bg=color, width=S(4)).pack(side="left", fill="y", pady=S(10) if WIN11 else 0)
+        tk.Label(f, text=G(icon), font=F["icon_l"], fg=color, bg=bgc).pack(side="left", anchor="n",
+                                                                          padx=(S(14), S(10)), pady=S(16))
+        box = tk.Frame(f, bg=bgc)
+        box.pack(side="left", fill="both", expand=True, pady=(S(10), S(12)))
+        tk.Label(box, text=header.upper(), font=F["tiny_b"], fg=color, bg=bgc, anchor="w").pack(fill="x")
+        tk.Label(box, text=title, font=F["toast"], fg=TXT, bg=bgc, anchor="w", justify="left",
+                 wraplength=W - S(100)).pack(fill="x", pady=(S(1), S(1)))
+        if msg:
+            tk.Label(box, text=msg, font=F["small"], fg=SUB, bg=bgc, anchor="w", justify="left",
+                     wraplength=W - S(100)).pack(fill="x")
+        tk.Label(f, text=G("close"), font=F["icon_s"], fg=DIM, bg=bgc, cursor="hand2").pack(
+            side="right", anchor="n", padx=S(10), pady=S(8))
+        t.update_idletasks()
+        H = max(S(80), t.winfo_reqheight())
+
+        pos = app.cfg.get("toast_pos", "br")
+        l, tp, r, b = work_area(app.root)
+        slot = 0
+        while slot in self.slots:
+            slot += 1
+        self.slots.append(slot)
+        m = S(16)
+        step = (H + S(10)) * slot
+        y = (tp + m + step) if pos[0] == "t" else (b - m - H - step)
+        if pos[1] == "l":
+            x1, x0, y0 = l + m, l - W, y
+        elif pos[1] == "r":
+            x1, x0, y0 = r - W - m, r, y
+        else:                                   # centre: slide in vertically
+            x1 = x0 = l + (r - l - W) // 2
+            y0 = y - S(30) if pos[0] == "t" else y + S(30)
+        t.geometry(f"{W}x{H}+{x0}+{y0}")
+        set_capture_hidden(t, app.cfg.get("hide_capture"))
+        t.update_idletasks()
+        round_corners(t)
+        state = {"closing": False}
+
+        def ease(p):
+            return 1 - (1 - p) ** 3
+
+        def anim(i, n, fr, to, a0, a1, done=None):
+            p = ease(i / n)
+            try:
+                t.geometry(f"+{int(fr[0] + (to[0] - fr[0]) * p)}+{int(fr[1] + (to[1] - fr[1]) * p)}")
+                t.attributes("-alpha", a0 + (a1 - a0) * p)
+            except tk.TclError:
+                return
+            if i < n:
+                t.after(15, lambda: anim(i + 1, n, fr, to, a0, a1, done))
+            elif done:
+                done()
+
+        def destroy():
+            if slot in self.slots:
+                self.slots.remove(slot)
+            try:
+                t.destroy()
+            except tk.TclError:
+                pass
+
+        def close(e=None):
+            if state["closing"]:
+                return
+            state["closing"] = True
+            anim(0, 12, (x1, y), (x0, y0), 0.97, 0.0, destroy)
+
+        def bind_all(w):
+            w.bind("<Button-1>", close)
+            for ch in w.winfo_children():
+                bind_all(ch)
+        bind_all(t)
+        anim(0, 14, (x0, y0), (x1, y), 0.0, 0.97)
+        t.after(8000, close)
+
+
+# ----------------------------------------------------------------------------
+# Confetti (only animates ~1 s, then gone)
+# ----------------------------------------------------------------------------
+def confetti(app, cx, cy):
+    S, sc = app.S, app.sc
+    size = S(520)
+    t = tk.Toplevel(app.root)
+    t.overrideredirect(True)
+    t.attributes("-topmost", True)
+    t.configure(bg=KEY)
+    try:
+        t.attributes("-transparentcolor", KEY)
+    except tk.TclError:
+        pass
+    t.geometry(f"{size}x{size}+{int(cx - size / 2)}+{int(cy - size / 2)}")
+    c = tk.Canvas(t, width=size, height=size, bg=KEY, highlightthickness=0)
+    c.pack()
+    set_capture_hidden(t, app.cfg.get("hide_capture"))
+    cols = [GREEN, BLUE, AMBER, "#ec4899", PURPLE, "#facc15", "#22d3ee", "#ffffff"]
+    mid = size / 2
+    ps = []
+    for _ in range(90):
+        ang = random.uniform(0, 2 * math.pi)
+        sp = random.uniform(3, 11) * sc
+        ps.append({"x": mid, "y": mid, "vx": math.cos(ang) * sp, "vy": math.sin(ang) * sp - 5 * sc,
+                   "a": random.uniform(0, 6.28), "va": random.uniform(-0.35, 0.35),
+                   "w": random.uniform(3, 6) * sc, "h": random.uniform(6, 12) * sc,
+                   "id": c.create_polygon(0, 0, 0, 0, 0, 0, fill=random.choice(cols), outline="")})
+    ring = c.create_oval(mid, mid, mid, mid, outline=GREEN, width=S(3))
+    pw, ph = S(150), S(36)
+    pill = round_rect(c, mid - pw / 2, mid - ph / 2, mid + pw / 2, mid + ph / 2, S(18), fill=GREEN, outline="")
+    txt = c.create_text(mid, mid, text="\u2713  On time!  +1", fill="white", font=F["semi"])
+
+    def step(i):
+        if i >= 72:
+            t.destroy()
+            return
+        g = 0.36 * sc
+        for p in ps:
+            p["vy"] += g
+            p["vx"] *= 0.985
+            p["x"] += p["vx"]
+            p["y"] += p["vy"]
+            p["a"] += p["va"]
+            ca, sa = math.cos(p["a"]), math.sin(p["a"])
+            hw = p["w"] / 2
+            hh = p["h"] * abs(math.cos(p["a"] * 1.7)) / 2 + 1
+            pts = []
+            for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+                pts += [p["x"] + dx * ca - dy * sa, p["y"] + dx * sa + dy * ca]
+            c.coords(p["id"], *pts)
+        r = min(i * S(7), S(110))
+        c.coords(ring, mid - r, mid - r, mid + r, mid + r)
+        if i > 16:
+            c.itemconfigure(ring, state="hidden")
+        lift = -min(i, 30) * sc * 1.6
+        c.coords(pill, *[v + (lift if k % 2 else 0) for k, v in enumerate(
+            [mid - pw / 2 + S(18), mid - ph / 2, mid + pw / 2 - S(18), mid - ph / 2, mid + pw / 2, mid - ph / 2,
+             mid + pw / 2, mid - ph / 2 + S(18), mid + pw / 2, mid + ph / 2 - S(18), mid + pw / 2, mid + ph / 2,
+             mid + pw / 2 - S(18), mid + ph / 2, mid - pw / 2 + S(18), mid + ph / 2, mid - pw / 2, mid + ph / 2,
+             mid - pw / 2, mid + ph / 2 - S(18), mid - pw / 2, mid - ph / 2 + S(18), mid - pw / 2, mid - ph / 2])])
+        c.coords(txt, mid, mid + lift)
+        if i > 58:
+            c.itemconfigure(pill, state="hidden")
+            c.itemconfigure(txt, state="hidden")
+        t.after(16, lambda: step(i + 1))
+    step(0)
+
+
+# ----------------------------------------------------------------------------
+# Month grid (used by Calendar + Add task dialog)
+# ----------------------------------------------------------------------------
+class MonthGrid(tk.Frame):
+    def __init__(self, parent, app, cell, on_pick, selected=None, bg=BG):
+        super().__init__(parent, bg=bg)
+        self.app, self.cell, self.on_pick, self.bgc = app, cell, on_pick, bg
+        self.sel = selected or dt.date.today()
+        self.month = self.sel.replace(day=1)
+        nav = tk.Frame(self, bg=bg)
+        nav.pack(fill="x", pady=(0, app.S(6)))
+        pv = tk.Label(nav, text=G("left"), font=F["icon_s"], fg=SUB, bg=bg, cursor="hand2", padx=app.S(6))
+        pv.pack(side="left")
+        pv.bind("<Button-1>", lambda e: self.shift(-1))
+        self.lbl = tk.Label(nav, text="", font=F["semi"], fg=TXT, bg=bg)
+        self.lbl.pack(side="left", expand=True)
+        nx = tk.Label(nav, text=G("right"), font=F["icon_s"], fg=SUB, bg=bg, cursor="hand2", padx=app.S(6))
+        nx.pack(side="right")
+        nx.bind("<Button-1>", lambda e: self.shift(1))
+        self.gf = tk.Frame(self, bg=bg)
+        self.gf.pack()
+        self.render()
+
+    def shift(self, n):
+        m = self.month.month - 1 + n
+        self.month = dt.date(self.month.year + m // 12, m % 12 + 1, 1)
+        self.render()
+
+    def select(self, d):
+        self.sel = d
+        if (d.year, d.month) != (self.month.year, self.month.month):
+            self.month = d.replace(day=1)
+        self.render()
+
+    def render(self):
+        """Cells are created once; afterwards only their text / colours change (fast, no flicker)."""
+        S, bg = self.app.S, self.bgc
+        z = self.cell
+        if not getattr(self, "_cells", None):
+            for i, n in enumerate("MTWTFSS"):
+                tk.Label(self.gf, text=n, font=F["tiny_b"], fg=DIM, bg=bg).grid(row=0, column=i, pady=(0, S(2)))
+            self._cells = []
+            for k in range(42):
+                c = tk.Label(self.gf, text="", compound="center", bg=bg, bd=0, cursor="hand2", font=F["small"])
+                c.grid(row=k // 7 + 1, column=k % 7, padx=1, pady=1)
+                dl = tk.Label(c, text="", font=("Segoe UI", 5), bd=0)
+                c.bind("<Button-1>", lambda e, k=k: self._pick(self._days[k]))
+                dl.bind("<Button-1>", lambda e, k=k: self._pick(self._days[k]))
+                c.bind("<Enter>", lambda e, k=k: self._hover(k, True))
+                c.bind("<Leave>", lambda e, k=k: self._hover(k, False))
+                self._cells.append((c, dl))
+        self.lbl.config(text=f"{self.month:%B %Y}")
+        days = list(calendar.Calendar(0).itermonthdates(self.month.year, self.month.month))
+        real = len(days)
+        for k, (c, dl) in enumerate(self._cells):
+            if k < real:
+                c.grid()
+            else:
+                c.grid_remove()
+        while len(days) < 42:
+            days.append(days[-1] + dt.timedelta(days=1))
+        self._days = days
+        counts = {}
+        for t in self.app.store.tasks_range(date_ts(days[0]), date_ts(days[-1]) + 86400):
+            d = dt.date.fromtimestamp(t["start_ts"])
+            n, done = counts.get(d, (0, 0))
+            counts[d] = (n + 1, done + (1 if t["done"] else 0))
+        today = dt.date.today()
+        self._fills = []
+        for k, d in enumerate(days):
+            c, dl = self._cells[k]
+            inm = d.month == self.month.month
+            sel = d == self.sel
+            fill = BLUE if sel else (SURF2 if inm else None)
+            self._fills.append(fill)
+            fg = "white" if sel else (GREEN if d == today else (TXT if inm else DIM))
+            c.config(text=str(d.day), fg=fg, image=aa_shape(z, z, S(7), fill, bg),
+                     font=F["small_b"] if d == today or sel else F["small"])
+            if d in counts:
+                n, done = counts[d]
+                dc = "white" if sel else (GREEN if done == n else AMBER)
+                dl.config(text="\u25cf" * min(n, 3), fg=dc, bg=fill or bg)
+                dl.place(relx=0.5, rely=0.8, anchor="center")
+            else:
+                dl.place_forget()
+
+    def _hover(self, k, on):
+        if self._days[k] == self.sel:
+            return
+        c, dl = self._cells[k]
+        fill = HOVER if on else self._fills[k]
+        c.config(image=aa_shape(self.cell, self.cell, self.app.S(7), fill, self.bgc))
+        if dl.winfo_ismapped():
+            dl.config(bg=fill or self.bgc)
+
+    def _pick(self, d):
+        self.select(d)
+        self.on_pick(d)
+
+
+# ----------------------------------------------------------------------------
+# Alarm-style day picker  ( M  T  W  T  F  S  S )
+# ----------------------------------------------------------------------------
+class DayPicker(tk.Frame):
+    def __init__(self, parent, app, mask, on_change, bg):
+        super().__init__(parent, bg=bg)
+        self.app, self.mask, self.on_change, self.bgc = app, mask, on_change, bg
+        self.sz = app.S(34)
+        self.cvs = []
+        for i, letter in enumerate("MTWTFSS"):
+            c = tk.Label(self, text=letter, font=F["small_b"], compound="center", bg=bg, bd=0, cursor="hand2")
+            c.pack(side="left", padx=(0, app.S(5)))
+            c.bind("<Button-1>", lambda e, i=i: self.flip(i))
+            self.cvs.append((c, letter))
+        self.draw()
+
+    def draw(self):
+        z = self.sz
+        for i, (c, letter) in enumerate(self.cvs):
+            on = bool(self.mask >> i & 1)
+            im = aa_shape(z, z, z / 2, BLUE if on else SURF2, self.bgc, ring=None if on else "#3a3f4a", ring_w=1.2)
+            c.config(image=im, fg="white" if on else SUB)
+
+    def set(self, mask):
+        self.mask = mask
+        self.draw()
+
+    def flip(self, i):
+        self.mask ^= 1 << i
+        self.draw()
+        self.on_change(self.mask)
+
+
+# ----------------------------------------------------------------------------
+# Add / edit task dialog
+# ----------------------------------------------------------------------------
+class TaskDialog:
+    def __init__(self, app, date=None, task=None, start=None, all_day=False):
+        self.app, self.task = app, task
+        S = app.S
+        self.rule = app.store.get_rule(task["rec_id"]) if task and task.get("rec_id") else None
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Edit task" if task else "New task")
+        t.configure(bg=BG)
+        t.resizable(False, False)
+        dark_titlebar(t)
+        pad = self.pad = S(18)
+        now = dt.datetime.now()
+        if task:
+            sd = dt.datetime.fromtimestamp(task["start_ts"])
+            ed = dt.datetime.fromtimestamp(task["end_ts"])
+            self.date = sd.date()
+        elif start is not None:
+            sd = start
+            ed = sd + dt.timedelta(hours=1)
+            self.date = sd.date()
+        else:
+            self.date = date or now.date()
+            if self.date == now.date():
+                base = now.replace(second=0, microsecond=0)
+                sd = base + dt.timedelta(minutes=30 - base.minute % 30)
+                if sd.date() != self.date:
+                    sd = base
+            else:
+                sd = dt.datetime.combine(self.date, dt.time(9, 0))
+            ed = sd + dt.timedelta(hours=1)
+
+        tk.Label(t, text="Edit task" if task else "New task", font=F["h1"], fg=TXT, bg=BG).pack(
+            anchor="w", padx=pad, pady=(pad, S(8)))
+
+        # which occurrences an edit applies to (only for repeating tasks)
+        self.scope = "one"
+        if self.rule:
+            sf = tk.Frame(t, bg=SURF)
+            sf.pack(fill="x", padx=pad, pady=(0, S(10)))
+            tk.Label(sf, text=G("repeat") + "  This task repeats. Change:", font=F["small"], fg=SUB, bg=SURF
+                     ).pack(anchor="w", padx=S(10), pady=(S(8), S(4)))
+            chips(sf, app, [("one", "Only this one"), ("future", "This & all future")], "one",
+                  self.set_scope, SURF).pack(anchor="w", padx=S(10), pady=(0, S(8)))
+
+        tk.Label(t, text="What do you need to do?", font=F["small"], fg=SUB, bg=BG).pack(anchor="w", padx=pad)
+        ef, self.title_e = rounded_entry(t, app, S(380), BG, font=F["input"])
+        ef.pack(anchor="w", padx=pad, pady=(S(4), S(12)))
+        if task:
+            self.title_e.insert(0, task["title"])
+
+        # date
+        tk.Label(t, text="Date", font=F["small"], fg=SUB, bg=BG).pack(anchor="w", padx=pad)
+        crow = tk.Frame(t, bg=BG)
+        crow.pack(fill="x", padx=pad, pady=(S(4), S(6)))
+        self.qchips = chips(crow, app, [("t", "Today"), ("m", "Tomorrow"), ("p", "Pick date")],
+                            self._qval(), self.quick, BG)
+        self.qchips.pack(side="left")
+        self.date_lbl = tk.Label(crow, text="", font=F["small_b"], fg=TXT, bg=BG)
+        self.date_lbl.pack(side="right")
+        self.grid_holder = tk.Frame(t, bg=BG)
+        self.grid_holder.pack(fill="x", padx=pad)
+        self.grid = MonthGrid(self.grid_holder, app, S(34), self.set_date, self.date, bg=BG)
+        self.grid_open = False
+        if self._qval() == "p":
+            self.toggle_grid(True)
+
+        # time  (a specific time, or anytime that day)
+        tk.Label(t, text="When", font=F["small"], fg=SUB, bg=BG).pack(anchor="w", padx=pad, pady=(S(6), 0))
+        self.all_day = bool(task and task.get("all_day")) or (task is None and all_day)
+        wrow = tk.Frame(t, bg=BG)
+        wrow.pack(fill="x", padx=pad, pady=(S(4), S(4)))
+        chips(wrow, app, [("time", "At a time"), ("any", "Anytime that day")],
+              "any" if self.all_day else "time", self.set_when, BG).pack(side="left")
+        self.time_holder = tk.Frame(t, bg=BG)
+        self.time_holder.pack(fill="x")
+        self.time_box = tk.Frame(self.time_holder, bg=BG)
+        self.any_note = tk.Label(self.time_holder, text="No fixed time \u2014 just get it done before the day ends.",
+                                 font=F["small"], fg=DIM, bg=BG, anchor="w")
+        if self.all_day and task:
+            sd = dt.datetime.combine(self.date, dt.time(9, 0))
+            ed = sd + dt.timedelta(hours=1)
+        tk.Label(self.time_box, text="Time  (e.g. 2:30 pm or 14:30)", font=F["small"], fg=SUB, bg=BG).pack(
+            anchor="w", padx=pad, pady=(S(2), 0))
+        trow = tk.Frame(self.time_box, bg=BG)
+        trow.pack(fill="x", padx=pad, pady=(S(4), S(6)))
+        self.start_e = self._time_entry(trow, fmt_time(sd.timestamp()))
+        tk.Label(trow, text="  \u2192  ", font=F["semi"], fg=SUB, bg=BG).pack(side="left")
+        self.end_e = self._time_entry(trow, fmt_time(ed.timestamp()))
+        self.start_e.bind("<KeyRelease>", lambda e: self.update_hint())
+        drow = tk.Frame(self.time_box, bg=BG)
+        drow.pack(fill="x", padx=pad, pady=(0, S(6)))
+        chips(drow, app, [(15, "15m"), (30, "30m"), (60, "1h"), (120, "2h"), (180, "3h")], None, self.dur,
+              BG).pack(side="left")
+        self.set_when("any" if self.all_day else "time")
+
+        # repeat
+        if self.rule:
+            self.rkind = self.rule["kind"]
+            self.rmask = self.rule["mask"] or (1 << self.date.weekday())
+        else:
+            self.rkind, self.rmask = "none", 1 << self.date.weekday()
+        self.rep_holder = tk.Frame(t, bg=BG)
+        self.rep_holder.pack(fill="x", padx=pad)
+        self.rep = tk.Frame(self.rep_holder, bg=BG)
+        tk.Label(self.rep, text="Repeat", font=F["small"], fg=SUB, bg=BG).pack(anchor="w", pady=(S(6), 0))
+        self.rchips = chips(self.rep, app, [("none", "Never"), ("daily", "Daily"), ("weekdays", "Weekdays"),
+                                            ("custom", "Custom days"), ("monthly", "Monthly")],
+                            self._rmode(), self.pick_repeat, BG)
+        self.rchips.pack(anchor="w", pady=(S(4), S(6)))
+        self.days_holder = tk.Frame(self.rep, bg=BG)
+        self.days_holder.pack(fill="x")
+        self.days = DayPicker(self.days_holder, app, self.rmask, self.flip_day, BG)
+        self.hint = tk.Label(self.rep, text="", font=F["small_b"], fg=GREEN, bg=BG, anchor="w", justify="left")
+        self.hint.pack(fill="x", pady=(S(4), 0))
+        self.one_note = tk.Label(self.rep_holder, text="Pick \u201cThis & all future\u201d to change the repeat.",
+                                 font=F["small"], fg=DIM, bg=BG, anchor="w")
+
+        self.err = tk.Label(t, text="", font=F["small"], fg=RED, bg=BG)
+        self.err.pack(anchor="w", padx=pad, pady=(S(4), 0))
+        brow = tk.Frame(t, bg=BG)
+        brow.pack(fill="x", padx=pad, pady=(S(6), pad))
+        save = tk.Label(brow, text="Save", font=F["semi"], bg=GREEN, fg="#06210f", padx=S(22), pady=S(7),
+                        cursor="hand2")
+        save.pack(side="right")
+        save.bind("<Button-1>", lambda e: self.save())
+        pillify(save, GREEN, "#34d872", radius=S(8))
+        cancel = tk.Label(brow, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(7),
+                          cursor="hand2")
+        cancel.pack(side="right", padx=S(8))
+        cancel.bind("<Button-1>", lambda e: t.destroy())
+        pillify(cancel, SURF2, HOVER, radius=S(8))
+        if task:
+            dl = tk.Label(brow, text="Delete", font=F["small_b"], bg=BG, fg=RED, cursor="hand2")
+            dl.pack(side="left")
+            dl.bind("<Button-1>", lambda e: self.delete())
+
+        t.bind("<Return>", lambda e: self.save())
+        t.bind("<Escape>", lambda e: t.destroy())
+        self.set_date(self.date)
+        self.refresh_repeat()
+        self.set_scope("one" if self.rule else "future")
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        l, tp, r, b = work_area(app.root)
+        t.geometry(f"+{l + max(0, (r - l - w) // 2)}+{tp + max(10, (b - tp - h) // 2)}")
+        t.attributes("-topmost", True)
+        t.lift()
+        t.focus_force()
+        self.title_e.focus_set()
+        t.after(400, lambda: t.winfo_exists() and t.attributes("-topmost", False))
+
+    # ---- date
+    def _qval(self):
+        today = dt.date.today()
+        if self.date == today:
+            return "t"
+        if self.date == today + dt.timedelta(days=1):
+            return "m"
+        return "p"
+
+    def quick(self, v):
+        today = dt.date.today()
+        if v == "p":
+            self.toggle_grid(not self.grid_open)
+            self.qchips.paint("p" if self.grid_open else self._qval())
+            return
+        d = today if v == "t" else today + dt.timedelta(days=1)
+        self.grid.select(d)
+        self.set_date(d)
+
+    def toggle_grid(self, show):
+        self.grid_open = show
+        if show:
+            self.grid.pack(pady=(S_(self.app, 4), S_(self.app, 6)))
+        else:
+            self.grid.pack_forget()
+
+    def set_date(self, d):
+        old = self.date
+        self.date = d
+        self.date_lbl.config(text=f"{d:%a}, {d:%b} {d.day}")
+        self.qchips.paint("p" if self.grid_open else self._qval())
+        # custom repeat that was only "the day I picked" follows the new date
+        if getattr(self, "rkind", None) == "days" and self.rmask == (1 << old.weekday()) and old != d:
+            self.rmask = 1 << d.weekday()
+            self.days.set(self.rmask)
+        if hasattr(self, "hint"):
+            self.update_hint()
+
+    def _time_entry(self, parent, val):
+        f, e = rounded_entry(parent, self.app, self.app.S(110), BG, font=F["input"], justify="center")
+        f.pack(side="left")
+        e.insert(0, val)
+        return e
+
+    def dur(self, v):
+        st = parse_time(self.start_e.get())
+        if not st:
+            return
+        e = dt.datetime.combine(self.date, dt.time(*st)) + dt.timedelta(minutes=v)
+        self.end_e.delete(0, "end")
+        self.end_e.insert(0, fmt_time(e.timestamp()))
+
+    def set_when(self, v):
+        self.all_day = v == "any"
+        if self.all_day:
+            self.time_box.pack_forget()
+            self.any_note.pack(anchor="w", padx=self.pad, pady=(S_(self.app, 2), S_(self.app, 8)))
+        else:
+            self.any_note.pack_forget()
+            self.time_box.pack(fill="x")
+        if hasattr(self, "hint"):
+            self.update_hint()
+
+    # ---- repeat
+    def _rmode(self):
+        if self.rkind == "none":
+            return "none"
+        if self.rkind == "monthly":
+            return "monthly"
+        return {127: "daily", 31: "weekdays"}.get(self.rmask, "custom")
+
+    def pick_repeat(self, v):
+        if v == "none":
+            self.rkind = "none"
+        elif v == "monthly":
+            self.rkind = "monthly"
+        else:
+            self.rkind = "days"
+            if v == "daily":
+                self.rmask = 127
+            elif v == "weekdays":
+                self.rmask = 31
+            elif self.rmask in (0, 127, 31):
+                self.rmask = 1 << self.date.weekday()
+            self.days.set(self.rmask)
+        self.refresh_repeat()
+
+    def flip_day(self, mask):
+        self.rmask = mask
+        self.rkind = "days" if mask else "none"
+        if not mask:
+            self.rmask = 1 << self.date.weekday()
+            self.days.set(self.rmask)
+        self.refresh_repeat()
+
+    def refresh_repeat(self):
+        self.rchips.paint(self._rmode())
+        if self.rkind == "days":
+            self.days.pack(anchor="w", pady=(0, S_(self.app, 2)))
+        else:
+            self.days.pack_forget()
+        self.update_hint()
+
+    def update_hint(self):
+        if self.rkind == "none":
+            self.hint.config(text="")
+            return
+        st = parse_time(self.start_e.get())
+        at = f" at {fmt_time(dt.datetime.combine(self.date, dt.time(*st)).timestamp())}" if st else ""
+        if self.all_day:
+            at = " (anytime that day)"
+        desc = describe_rule(self.rkind, self.rmask, self.date.day)
+        extra = "  (months without that day are skipped)" if self.rkind == "monthly" and self.date.day > 28 else ""
+        self.hint.config(text=f"{G('repeat')}  Repeats {desc}{at}{extra}")
+
+    def set_scope(self, v):
+        self.scope = v
+        if v == "one" and self.rule:
+            self.rep.pack_forget()
+            self.one_note.pack(anchor="w", pady=(S_(self.app, 6), 0))
+        else:
+            self.one_note.pack_forget()
+            self.rep.pack(fill="x")
+
+    # ---- save / delete
+    def save(self):
+        st_ = self.app.store
+        title = self.title_e.get().strip()
+        if not title:
+            self.err.config(text="Type a task name first.")
+            return
+        ad = self.all_day
+        st, en = parse_time(self.start_e.get()), parse_time(self.end_e.get())
+        if ad:
+            st, en = (0, 0), (23, 59)
+        if not st or not en:
+            self.err.config(text="Time format: 2:30 pm  or  14:30")
+            return
+        s = dt.datetime.combine(self.date, dt.time(*st))
+        e = dt.datetime.combine(self.date, dt.time(*en))
+        if ad:
+            e = s + dt.timedelta(seconds=86399)      # whole day
+        elif e <= s:
+            e += dt.timedelta(days=1)     # e.g. 11 pm -> 1 am
+        start_min = st[0] * 60 + st[1]
+        dur_min = int((e - s).total_seconds() // 60)
+        kind, mask, mday = self.rkind, self.rmask, self.date.day
+        task, rule = self.task, self.rule
+
+        if rule and self.scope == "one":
+            st_.update_task(task["id"], title, s.timestamp(), e.timestamp(), ad)
+        elif rule:  # this & all future
+            occ = task["occ_date"]
+            if kind != "none":
+                st_.update_rule(rule["id"], title=title, start_min=start_min, dur_min=dur_min, kind=kind,
+                                all_day=1 if ad else 0,
+                                mask=mask, mday=mday, start_date=min(occ, self.date.isoformat()),
+                                until_date=None)
+                st_.delete_future_occ(rule["id"], occ)
+                st_.clear_skips(rule["id"], occ)
+                st_.generate()
+            else:   # stop repeating from here; keep this one as a normal task
+                self.app.end_rule(rule["id"], occ, keep_id=task["id"])
+                st_.detach(task["id"])
+                st_.update_task(task["id"], title, s.timestamp(), e.timestamp(), ad)
+        elif kind != "none":  # new repeating task (or a normal task turned into one)
+            start_date = self.date
+            if self.date == dt.date.today() and e < dt.datetime.now():
+                start_date += dt.timedelta(days=1)   # today's slot already passed
+            st_.add_rule(title, start_min, dur_min, kind, mask, mday, start_date.isoformat(), ad)
+            if task:
+                st_.delete_task(task["id"])
+            st_.generate()
+        elif task:
+            st_.update_task(task["id"], title, s.timestamp(), e.timestamp(), ad)
+        else:
+            st_.add_task(title, s.timestamp(), e.timestamp(), ad)
+        self.t.destroy()
+        self.app.refresh_all()
+
+    def delete(self):
+        if self.rule:
+            m = self.app.make_menu()
+            m.add_command(label="  Delete only this one",
+                          command=lambda: (self.app.delete_task(self.task["id"], "one"), self.t.destroy()))
+            m.add_command(label="  Delete this & all future",
+                          command=lambda: (self.app.delete_task(self.task["id"], "future"), self.t.destroy()))
+            x, y = self.t.winfo_pointerxy()
+            m.tk_popup(x, y)
+            return
+        self.app.delete_task(self.task["id"])
+        self.t.destroy()
+
+
+# ----------------------------------------------------------------------------
+# Calendar window  (Google-Calendar style: Day / Week / Month / Schedule)
+# ----------------------------------------------------------------------------
+def task_colors(t, now):
+    """(fill, text) for a task block."""
+    if t["done"]:
+        return "#1e6b41", "#d7f5e3"
+    if now > t["end_ts"]:
+        return "#8f3434", "#ffe1e1"
+    if t["start_ts"] <= now <= t["end_ts"] and not t.get("all_day"):
+        return "#3d7bf2", "#ffffff"
+    return "#2c4f9e", "#e6edff"
+
+
+_FONT_CACHE = {}
+
+
+def fit(text, font, maxw):
+    """Cut text with \u2026 so it fits in maxw pixels (one line)."""
+    f = _FONT_CACHE.get(font)
+    if f is None:
+        f = _FONT_CACHE[font] = tkfont.Font(font=font)
+    if maxw <= 8:
+        return ""
+    if f.measure(text) <= maxw:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if f.measure(text[:mid] + "\u2026") <= maxw:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "\u2026" if lo else ""
+
+
+def week_start(d):
+    return d - dt.timedelta(days=d.weekday())          # Monday
+
+
+class CalendarWin:
+    VIEWS = [("day", "Day", "D"), ("week", "Week", "W"), ("month", "Month", "M"), ("schedule", "Schedule", "A")]
+
+    def __init__(self, app, date=None):
+        self.app = app
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 Calendar")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        sw, sh = t.winfo_screenwidth(), t.winfo_screenheight()
+        W, H = min(S(1080), sw - S(60)), min(S(700), sh - S(110))
+        t.geometry(f"{W}x{H}+{max(0, (sw - W) // 2)}+{max(0, (sh - H) // 2 - S(30))}")
+        t.minsize(S(760), S(480))
+        self.view = app.cfg.get("cal_view", "week")
+        self.anchor = date or dt.date.today()
+        self.hour_h = S(46)
+        self.gutter = S(58)
+        self._job = None
+        self._scrolled_for = None
+
+        # ---- toolbar
+        tb = tk.Frame(t, bg=BG)
+        tb.pack(fill="x", padx=S(14), pady=(S(12), S(8)))
+        cr = tk.Label(tb, text="+  Create", font=F["semi"], bg=BLUE, fg="white", padx=S(16), pady=S(7),
+                      cursor="hand2")
+        cr.pack(side="left")
+        cr.bind("<Button-1>", lambda e: TaskDialog(app, self.anchor))
+        pillify(cr, BLUE, "#6a9dff", radius=S(9))
+        td = tk.Label(tb, text="Today", font=F["semi"], bg=SURF2, fg=TXT, padx=S(14), pady=S(7), cursor="hand2")
+        td.pack(side="left", padx=(S(14), S(8)))
+        td.bind("<Button-1>", lambda e: self.goto(dt.date.today()))
+        pillify(td, SURF2, HOVER, radius=S(9))
+        for g, d in (("left", -1), ("right", 1)):
+            b = tk.Label(tb, text=G(g), font=F["icon"], bg=BG, fg=SUB, padx=S(8), pady=S(6), cursor="hand2")
+            b.pack(side="left")
+            b.bind("<Button-1>", lambda e, d=d: self.move(d))
+            pillify(b, BG, SURF2, fg_hover=TXT)
+        self.title_lbl = tk.Label(tb, text="", font=F["h1"], fg=TXT, bg=BG)
+        self.title_lbl.pack(side="left", padx=S(12))
+        self.vchips = chips(tb, app, [(v, f"{n}") for v, n, k in self.VIEWS], self.view, self.set_view, BG)
+        self.vchips.pack(side="right")
+
+        # ---- body
+        body = tk.Frame(t, bg=BG)
+        body.pack(fill="both", expand=True, padx=S(14), pady=(0, S(14)))
+        left = tk.Frame(body, bg=BG)
+        left.pack(side="left", fill="y", padx=(0, S(14)))
+        self.mini = MonthGrid(left, app, S(30), self.goto, self.anchor, bg=BG)
+        self.mini.pack(anchor="n")
+        self.main = tk.Frame(body, bg=SURF)
+        self.main.pack(side="left", fill="both", expand=True)
+
+        for key, v in (("d", "day"), ("w", "week"), ("m", "month"), ("a", "schedule")):
+            t.bind(f"<KeyPress-{key}>", lambda e, v=v: self.set_view(v))
+        t.bind("<KeyPress-t>", lambda e: self.goto(dt.date.today()))
+        t.bind("<Left>", lambda e: self.move(-1))
+        t.bind("<Right>", lambda e: self.move(1))
+        t.protocol("WM_DELETE_WINDOW", self.close)
+        self.render()
+        t.lift()
+        t.focus_force()
+
+    # ---- navigation
+    def close(self):
+        if self._job:
+            try:
+                self.t.after_cancel(self._job)
+            except tk.TclError:
+                pass
+        if self in self.app.cal_wins:
+            self.app.cal_wins.remove(self)
+        self.t.destroy()
+
+    def set_view(self, v):
+        self.view = v
+        self.app.set_cfg("cal_view", v)
+        self.vchips.paint(v)
+        self._scrolled_for = None
+        self.render()
+
+    def goto(self, d):
+        self.anchor = d
+        self._scrolled_for = None
+        self.render()
+
+    def move(self, n):
+        a = self.anchor
+        if self.view == "day":
+            a += dt.timedelta(days=n)
+        elif self.view == "week":
+            a += dt.timedelta(days=7 * n)
+        elif self.view == "month":
+            m = a.month - 1 + n
+            a = dt.date(a.year + m // 12, m % 12 + 1, 1)
+        else:
+            a += dt.timedelta(days=14 * n)
+        self.goto(a)
+
+    def refresh(self):
+        self.render()
+
+    def tasks_between(self, d0, d1):
+        """tasks whose day is in [d0, d1] (dates). Makes sure repeating ones exist that far out."""
+        need = (d1 - dt.date.today()).days
+        if need > 45:
+            self.app.store.generate(min(need + 1, 400))
+        return self.app.store.tasks_range(date_ts(d0), date_ts(d1) + 86400)
+
+    def render(self):
+        if self._job:
+            try:
+                self.t.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        for ch in self.main.winfo_children():
+            ch.destroy()
+        a = self.anchor
+        if self.mini.sel != a:
+            self.mini.select(a)
+        else:
+            self.mini.render()
+        if self.view == "day":
+            self.title_lbl.config(text=f"{a:%A}, {a:%B} {a.day}, {a.year}")
+            self.render_grid([a])
+        elif self.view == "week":
+            w0 = week_start(a)
+            w1 = w0 + dt.timedelta(days=6)
+            if w0.month == w1.month:
+                txt = f"{w0:%B} {w0.day} \u2013 {w1.day}, {w1.year}"
+            else:
+                txt = f"{w0:%b} {w0.day} \u2013 {w1:%b} {w1.day}, {w1.year}"
+            self.title_lbl.config(text=txt)
+            self.render_grid([w0 + dt.timedelta(days=i) for i in range(7)])
+        elif self.view == "month":
+            self.title_lbl.config(text=f"{a:%B %Y}")
+            self.render_month()
+        else:
+            self.title_lbl.config(text=f"Schedule from {a:%b} {a.day}")
+            self.render_schedule()
+
+    # ---- Day / Week: hour grid
+    def render_grid(self, days):
+        S = self.app.S
+        self.days = days
+        self.ttasks = self.tasks_between(days[0], days[-1])
+        self.head = tk.Canvas(self.main, height=S(62), bg=SURF, highlightthickness=0)
+        self.head.pack(fill="x")
+        self.alld = tk.Canvas(self.main, height=S(26), bg=SURF, highlightthickness=0)
+        self.alld.pack(fill="x")
+        tk.Frame(self.main, bg=BORDER, height=1).pack(fill="x")
+        self.gc = tk.Canvas(self.main, bg=SURF, highlightthickness=0, yscrollincrement=S(24))
+        self.gc.pack(fill="both", expand=True)
+        CanvasScroll(self.gc)
+        self.gc.bind("<Configure>", lambda e: self.draw_grid())
+        self.gc.bind("<Button-1>", self.grid_click)
+        self.alld.bind("<Button-1>", self.allday_click)
+        self._hit = False
+
+    def col_x(self, i):
+        w = max(1, self.gc.winfo_width())
+        colw = (w - self.gutter) / len(self.days)
+        return self.gutter + i * colw, colw
+
+    def draw_grid(self):
+        S, gc, hh = self.app.S, self.gc, self.hour_h
+        now = time.time()
+        today = dt.date.today()
+        w = gc.winfo_width()
+        n = len(self.days)
+        _, colw = self.col_x(0)
+        total = 24 * hh
+        gc.delete("all")
+        gc.configure(scrollregion=(0, 0, w, total))
+        # header
+        h = self.head
+        h.delete("all")
+        for i, d in enumerate(self.days):
+            x0, _ = self.col_x(i)
+            cx = x0 + colw / 2
+            is_t = d == today
+            h.create_text(cx, S(14), text=f"{d:%a}".upper(), fill=BLUE if is_t else SUB, font=F["tiny_b"])
+            if is_t:
+                h.create_image(cx, S(41), image=aa_shape(S(36), S(36), S(18), BLUE, SURF))
+            tag = f"hd{i}"
+            h.create_text(cx, S(41), text=str(d.day), fill="white" if is_t else TXT, font=F["h1"], tags=tag)
+            h.tag_bind(tag, "<Button-1>", lambda e, d=d: (setattr(self, "view", "day"), self.vchips.paint("day"),
+                                                         self.app.set_cfg("cal_view", "day"), self.goto(d)))
+        z = time.strftime("%z")
+        h.create_text(self.gutter - S(8), S(48), text=f"{z[:3]}:{z[3:]}" if len(z) == 5 else "",
+                      fill=DIM, font=F["tiny"], anchor="e")
+        # all-day row
+        ad = self.alld
+        ad.delete("all")
+        per = {}
+        for t in self.ttasks:
+            if t.get("all_day"):
+                per.setdefault(dt.date.fromtimestamp(t["start_ts"]), []).append(t)
+        rows = max([len(v) for v in per.values()] + [1])
+        ad.config(height=S(6) + rows * S(22))
+        ad.create_text(self.gutter - S(8), S(14), text="anytime", fill=DIM, font=F["tiny"], anchor="e")
+        for i, d in enumerate(self.days):
+            x0, _ = self.col_x(i)
+            for k, t in enumerate(per.get(d, [])):
+                fill, fg = task_colors(t, now)
+                tag = f"a{t['id']}"
+                y0 = S(3) + k * S(22)
+                ad.create_image(x0 + S(3), y0, anchor="nw", tags=tag,
+                                image=aa_shape(colw - S(7), S(19), S(6), fill, SURF))
+                fnt = F["strike"] if t["done"] else F["small_b"]
+                ad.create_text(x0 + S(9), y0 + S(10), text=fit(t["title"], fnt, colw - S(16)), fill=fg, anchor="w",
+                               font=fnt, tags=tag)
+                ad.tag_bind(tag, "<Button-1>", lambda e, tid=t["id"]: self.open_task(tid))
+        # grid lines + today tint
+        for i, d in enumerate(self.days):
+            x0, _ = self.col_x(i)
+            if d == today:
+                gc.create_rectangle(x0, 0, x0 + colw, total, fill="#1d2230", outline="")
+            gc.create_line(x0, 0, x0, total, fill="#262a33")
+        for hr in range(24):
+            y = hr * hh
+            gc.create_line(self.gutter - S(6), y, w, y, fill="#262a33")
+            if hr:
+                lab = dt.time(hr).strftime("%I %p").lstrip("0")
+                gc.create_text(self.gutter - S(10), y, text=lab, fill=DIM, font=F["tiny"], anchor="e")
+        # timed tasks (side by side when they overlap)
+        for i, d in enumerate(self.days):
+            x0, _ = self.col_x(i)
+            d0 = date_ts(d)
+            items = [t for t in self.ttasks if not t.get("all_day") and dt.date.fromtimestamp(t["start_ts"]) == d]
+            items.sort(key=lambda t: (t["start_ts"], -t["end_ts"]))
+            cols_end, place, cluster = [], {}, []
+            groups = []
+            for t in items:
+                if cluster and t["start_ts"] >= max(x["end_ts"] for x in cluster):
+                    groups.append(cluster)
+                    cluster, cols_end = [], []
+                for ci, ce in enumerate(cols_end):
+                    if ce <= t["start_ts"]:
+                        cols_end[ci] = t["end_ts"]
+                        place[t["id"]] = ci
+                        break
+                else:
+                    place[t["id"]] = len(cols_end)
+                    cols_end.append(t["end_ts"])
+                cluster.append(t)
+            if cluster:
+                groups.append(cluster)
+            for grp in groups:
+                ncol = max(place[t["id"]] for t in grp) + 1
+                for t in grp:
+                    top = (t["start_ts"] - d0) / 3600 * hh
+                    bot = min(total, max(top + S(20), (t["end_ts"] - d0) / 3600 * hh))
+                    cw = (colw - S(8)) / ncol
+                    bx0 = x0 + S(3) + place[t["id"]] * cw
+                    bx1 = bx0 + cw - S(2)
+                    fill, fg = task_colors(t, now)
+                    tag = f"t{t['id']}"
+                    colbg = "#1d2230" if d == today else SURF
+                    gc.create_image(bx0, top + 1, anchor="nw", tags=tag,
+                                    image=aa_shape(bx1 - bx0, max(4, bot - top - 2), S(7), fill, colbg))
+                    fnt = F["strike"] if t["done"] else F["small_b"]
+                    tw = bx1 - bx0 - S(12)
+                    when = f"{fmt_time(t['start_ts'])} \u2013 {fmt_time(t['end_ts'])}"
+                    if bot - top >= S(38):
+                        gc.create_text(bx0 + S(7), top + S(5), text=fit(t["title"], fnt, tw), fill=fg,
+                                       anchor="nw", font=fnt, tags=tag)
+                        gc.create_text(bx0 + S(7), top + S(23), anchor="nw", fill=fg, font=F["tiny"], tags=tag,
+                                       text=fit(when, F["tiny"], tw))
+                    else:
+                        gc.create_text(bx0 + S(7), (top + bot) / 2, anchor="w", fill=fg, font=F["tiny"], tags=tag,
+                                       text=fit(f"{t['title']}, {fmt_time(t['start_ts'])}", F["tiny"], tw))
+                    gc.tag_bind(tag, "<Button-1>", lambda e, tid=t["id"]: self.open_task(tid))
+                    gc.tag_bind(tag, "<Enter>", lambda e: gc.config(cursor="hand2"))
+                    gc.tag_bind(tag, "<Leave>", lambda e: gc.config(cursor=""))
+        self.draw_now()
+        key = (self.view, self.days[0])
+        if self._scrolled_for != key:
+            self._scrolled_for = key
+            hr = dt.datetime.now().hour if today in self.days else 8
+            gc.yview_moveto(max(0, hr - 2) * hh / total)
+
+    def draw_now(self):
+        S, gc = self.app.S, self.gc
+        try:
+            gc.delete("now")
+        except tk.TclError:
+            return
+        today = dt.date.today()
+        if today in self.days:
+            i = self.days.index(today)
+            x0, colw = self.col_x(i)
+            n = dt.datetime.now()
+            y = (n.hour + n.minute / 60) * self.hour_h
+            gc.create_line(x0, y, x0 + colw, y, fill="#ea4335", width=max(2, S(2)), tags="now")
+            gc.create_image(x0, y, tags="now", image=aa_shape(S(12), S(12), S(6), "#ea4335", "#1d2230"))
+        self._job = self.t.after(60000, self.draw_now)     # only while the calendar is open
+
+    def open_task(self, tid):
+        self._hit = True
+        t = self.app.store.get_task(tid)
+        if t:
+            TaskDialog(self.app, task=t)
+
+    def grid_click(self, e):
+        if self._hit:
+            self._hit = False
+            return
+        x0, colw = self.col_x(0)
+        if e.x < self.gutter:
+            return
+        i = min(len(self.days) - 1, int((e.x - self.gutter) // colw))
+        y = self.gc.canvasy(e.y)
+        mins = int(y / self.hour_h * 60) // 30 * 30
+        start = dt.datetime.combine(self.days[i], dt.time(0)) + dt.timedelta(minutes=min(mins, 23 * 60 + 30))
+        TaskDialog(self.app, start=start)
+
+    def allday_click(self, e):
+        if self._hit:
+            self._hit = False
+            return
+        if e.x < self.gutter:
+            return
+        _, colw = self.col_x(0)
+        i = min(len(self.days) - 1, int((e.x - self.gutter) // colw))
+        TaskDialog(self.app, self.days[i], all_day=True)
+
+    # ---- Month
+    def render_month(self):
+        self.mc = tk.Canvas(self.main, bg=SURF, highlightthickness=0)
+        self.mc.pack(fill="both", expand=True)
+        a = self.anchor
+        self.mdays = list(calendar.Calendar(0).itermonthdates(a.year, a.month))
+        self.mtasks = self.tasks_between(self.mdays[0], self.mdays[-1])
+        self.mc.bind("<Configure>", lambda e: self.draw_month())
+        self.mc.bind("<Button-1>", self.month_click)
+        self._hit = False
+
+    def draw_month(self):
+        S, c = self.app.S, self.mc
+        now = time.time()
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        top = S(28)
+        rows = len(self.mdays) // 7
+        cw, ch = w / 7, (h - top) / rows
+        self.mgeom = (top, cw, ch)
+        for i, n in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")):
+            c.create_text(i * cw + cw / 2, S(15), text=n, fill=SUB, font=F["tiny_b"])
+        per = {}
+        for t in self.mtasks:
+            per.setdefault(dt.date.fromtimestamp(t["start_ts"]), []).append(t)
+        for v in per.values():
+            v.sort(key=lambda t: (0 if t.get("all_day") else 1, t["start_ts"]))
+        today = dt.date.today()
+        for k, d in enumerate(self.mdays):
+            r_, c_ = divmod(k, 7)
+            x0, y0 = c_ * cw, top + r_ * ch
+            c.create_rectangle(x0, y0, x0 + cw, y0 + ch, outline="#262a33",
+                               fill="#1d2230" if d == today else SURF)
+            inm = d.month == self.anchor.month
+            tag = f"md{k}"
+            if d == today:
+                c.create_image(x0 + cw / 2, y0 + S(15), tags=tag, image=aa_shape(S(26), S(26), S(13), BLUE, "#1d2230"))
+            c.create_text(x0 + cw / 2, y0 + S(15), text=str(d.day) if d.day != 1 else f"{d:%b} 1",
+                          fill="white" if d == today else (TXT if inm else DIM), font=F["small_b"], tags=tag)
+            c.tag_bind(tag, "<Button-1>", lambda e, d=d: self.open_day(d))
+            lst = per.get(d, [])
+            nfit = max(0, int((ch - S(32)) // S(19)))
+            show = lst if len(lst) <= nfit else lst[:max(0, nfit - 1)]
+            for j, t in enumerate(show):
+                yy = y0 + S(30) + j * S(19)
+                fill, fg = task_colors(t, now)
+                ttag = f"m{t['id']}"
+                cellbg = "#1d2230" if d == today else SURF
+                if t.get("all_day"):
+                    c.create_image(x0 + S(4), yy, anchor="nw", tags=ttag,
+                                   image=aa_shape(cw - S(8), S(17), S(5), fill, cellbg))
+                    fnt = F["strike"] if t["done"] else F["tiny_b"]
+                    c.create_text(x0 + S(9), yy + S(9), text=fit(t["title"], fnt, cw - S(16)), anchor="w",
+                                  fill=fg, tags=ttag, font=fnt)
+                else:
+                    c.create_image(x0 + S(7), yy + S(5), anchor="nw", tags=ttag,
+                                   image=aa_shape(S(8), S(8), S(4), fill, cellbg))
+                    tm = dt.datetime.fromtimestamp(t["start_ts"]).strftime("%I:%M%p").lstrip("0").lower()
+                    fnt = F["strike"] if t["done"] else F["tiny"]
+                    c.create_text(x0 + S(19), yy + S(9), text=fit(f"{tm} {t['title']}", fnt, cw - S(24)),
+                                  anchor="w", tags=ttag, fill=TXT if inm else DIM, font=fnt)
+                c.tag_bind(ttag, "<Button-1>", lambda e, tid=t["id"]: self.open_task(tid))
+            if len(show) < len(lst):
+                mtag = f"more{k}"
+                c.create_text(x0 + S(9), y0 + S(30) + len(show) * S(19) + S(8), anchor="w", fill=SUB,
+                              text=f"+{len(lst) - len(show)} more", font=F["tiny_b"], tags=mtag)
+                c.tag_bind(mtag, "<Button-1>", lambda e, d=d: self.open_day(d))
+
+    def open_day(self, d):
+        self._hit = True
+        self.view = "day"
+        self.vchips.paint("day")
+        self.app.set_cfg("cal_view", "day")
+        self.goto(d)
+
+    def month_click(self, e):
+        if self._hit:
+            self._hit = False
+            return
+        top, cw, ch = self.mgeom
+        if e.y < top:
+            return
+        k = int((e.y - top) // ch) * 7 + int(e.x // cw)
+        if 0 <= k < len(self.mdays):
+            TaskDialog(self.app, self.mdays[k])
+
+    # ---- Schedule (agenda list)
+    def render_schedule(self):
+        S, app = self.app.S, self.app
+        sa = ScrollArea(self.main, SURF, step=S(24))
+        sa.pack(fill="both", expand=True, padx=S(8), pady=S(8))
+        a = self.anchor
+        tasks = self.tasks_between(a, a + dt.timedelta(days=60))
+        if not tasks:
+            tk.Label(sa.inner, text="Nothing scheduled in the next 60 days.", font=F["body"], fg=DIM,
+                     bg=SURF).pack(anchor="w", padx=S(12), pady=S(12))
+        now = time.time()
+        last = None
+        for t in tasks:
+            d = dt.date.fromtimestamp(t["start_ts"])
+            if d != last:
+                last = d
+                hd = tk.Frame(sa.inner, bg=SURF)
+                hd.pack(fill="x", padx=S(6), pady=(S(12), S(2)))
+                isd = d == dt.date.today()
+                tk.Label(hd, text=str(d.day), font=F["h1"], fg="white" if isd else TXT,
+                         bg=BLUE if isd else SURF, padx=S(8)).pack(side="left")
+                tk.Label(hd, text=f"{d:%b, %a}".upper(), font=F["tiny_b"], fg=BLUE if isd else SUB,
+                         bg=SURF).pack(side="left", padx=S(8))
+            app.task_row(sa.inner, t, now, bg=SURF2, on_bg=SURF)
+
+
+def S_(app, v):
+    return app.S(v)
+
+
+# ----------------------------------------------------------------------------
+# Websites: domain -> subdomain -> page, built from browser sessions
+# ----------------------------------------------------------------------------
+def web_sessions(app, d0, d1=None):
+    """Browser sessions for day(s) [d0..d1] (ISO strings), each with 'dom', 'host', 'page', 'secs'."""
+    d1 = d1 or d0
+    out = app.store.sessions_days(d0, d1, sorted(BROWSER_NAMES))
+    cur = app.tracker.cur
+    today = dt.date.today().isoformat()
+    if cur and cur[0] in BROWSER_NAMES and d0 <= today <= d1:
+        out.append({"app": cur[0], "site": cur[1], "title": cur[2], "start_ts": cur[3], "end_ts": cur[4],
+                    "url": None, "live": True})
+    for x in out:
+        page = page_title(x["title"]) or x["site"] or "Untitled"
+        url = x.get("url") or app.urlbook.lookup(page)
+        dom, host = url_parts(url) if url else (None, None)
+        if not dom:                                     # address unknown: group by the site name
+            dom = host = x["site"] or "Unknown"
+            if dom == "New tab":
+                dom, host = "Browser pages", "New tab"
+        x["dom"], x["host"], x["page"], x["url"] = dom, host, page, url
+        x["secs"] = max(0.0, x["end_ts"] - x["start_ts"])
+    return out
+
+
+def web_tree(sess):
+    tree = {}
+    for x in sess:
+        d = tree.setdefault(x["dom"], {"secs": 0.0, "hosts": {}})
+        d["secs"] += x["secs"]
+        h = d["hosts"].setdefault(x["host"], {"secs": 0.0, "pages": {}})
+        h["secs"] += x["secs"]
+        h["pages"][x["page"]] = h["pages"].get(x["page"], 0.0) + x["secs"]
+    return sorted(tree.items(), key=lambda kv: -kv[1]["secs"])
+
+
+def split_by_hour(intervals):
+    """[(start, end)] -> 24 values of seconds per local hour (for the day of each interval)."""
+    out = [0.0] * 24
+    for s0, e0 in intervals:
+        t = s0
+        while t < e0:
+            d = dt.datetime.fromtimestamp(t)
+            nxt = (d.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)).timestamp()
+            seg = min(e0, nxt) - t
+            out[d.hour] += seg
+            t += seg if seg > 0 else 1
+    return out
+
+
+# ---- small charts (drawn once, plain canvas)
+def chart_hours(parent, app, hours, color, bg):
+    S = app.S
+    w, h = S(430), S(84)
+    c = tk.Canvas(parent, width=w, height=h, bg=bg, highlightthickness=0)
+    mx = max(max(hours), 300)
+    base = h - S(16)
+    bw = w / 24
+    cur = dt.datetime.now().hour
+    peak = max(range(24), key=lambda i: hours[i]) if max(hours) > 0 else None
+    for i, v in enumerate(hours):
+        bh = v / mx * (base - S(12))
+        x0 = i * bw + 1
+        c.create_rectangle(x0, base - max(bh, 1.5 if v else 0), x0 + bw - 2, base,
+                           fill=color if i == peak else "#3a4352", outline="")
+        if i == peak and v >= 60:
+            c.create_text(x0 + bw / 2, base - bh - S(7), text=fmt_dur(v), fill=SUB, font=F["tiny"])
+    c.create_line(0, base, w, base, fill=SURF2)
+    for i, lab in ((0, "12a"), (3, "3a"), (6, "6a"), (9, "9a"), (12, "12p"), (15, "3p"), (18, "6p"), (21, "9p")):
+        c.create_text(i * bw + 1, h - S(6), text=lab, fill=DIM, font=F["tiny"], anchor="w")
+    c.create_line(cur * bw + bw / 2, base + 2, cur * bw + bw / 2, base + S(5), fill=BLUE, width=2)
+    return c
+
+
+def chart_timeline(parent, app, runs, sess, color, bg, day):
+    """One strip for the day: faint = window open, bright = actively used."""
+    S = app.S
+    w, h = S(430), S(58)
+    c = tk.Canvas(parent, width=w, height=h, bg=bg, highlightthickness=0)
+    a = date_ts(dt.date.fromisoformat(day))
+    pts = [r["open_ts"] for r in runs] + [x["start_ts"] for x in sess]
+    ends = [(r["close_ts"] or time.time()) for r in runs] + [x["end_ts"] for x in sess]
+    if not pts:
+        c.create_text(w / 2, h / 2, text="No activity", fill=DIM, font=F["small"])
+        return c
+    lo = max(a, math.floor((min(pts) - a) / 3600) * 3600 + a)
+    hi = min(a + 86400, math.ceil((max(ends) - a) / 3600) * 3600 + a)
+    if hi - lo < 3600:
+        hi = lo + 3600
+    sx = lambda t: (max(lo, min(hi, t)) - lo) / (hi - lo) * w
+    y0, y1 = S(6), S(30)
+    c.create_rectangle(0, y0, w, y1, fill=SURF2, outline="")
+    for r in runs:
+        c.create_rectangle(sx(r["open_ts"]), y0, sx(r["close_ts"] or time.time()), y1, fill="#33405a", outline="")
+    for x in sess:
+        x0, x1 = sx(x["start_ts"]), sx(x["end_ts"])
+        c.create_rectangle(x0, y0 + S(4), max(x0 + 2, x1), y1 - S(4), fill=color, outline="")
+    hours = int((hi - lo) // 3600)
+    stepH = 1 if hours <= 6 else (2 if hours <= 12 else 3)
+    for k in range(0, hours + 1, stepH):
+        t = lo + k * 3600
+        x = sx(t)
+        c.create_line(x, y1, x, y1 + S(4), fill=DIM)
+        lab = dt.datetime.fromtimestamp(t).strftime("%I%p").lstrip("0").lower()
+        anc = "w" if x < S(16) else ("e" if x > w - S(16) else "center")
+        c.create_text(x, y1 + S(13), text=lab, fill=DIM, font=F["tiny"], anchor=anc)
+    if lo <= time.time() <= hi:
+        x = sx(time.time())
+        c.create_line(x, y0 - S(3), x, y1 + S(3), fill="#ea4335", width=2)
+    return c
+
+
+def chart_week(parent, app, days, vals, color, bg):
+    S = app.S
+    w, h = S(430), S(88)
+    c = tk.Canvas(parent, width=w, height=h, bg=bg, highlightthickness=0)
+    mx = max(max(vals), 600)
+    slot = w / len(days)
+    top, bh_max = S(14), S(52)
+    for i, (d, v) in enumerate(zip(days, vals)):
+        x0, x1 = i * slot + slot * 0.22, i * slot + slot * 0.78
+        bh = v / mx * bh_max
+        last = i == len(days) - 1
+        c.create_rectangle(x0, top + bh_max - max(bh, 1.5 if v else 0), x1, top + bh_max,
+                           fill=color if last else "#3a4352", outline="")
+        if v >= 60:
+            c.create_text((x0 + x1) / 2, top + bh_max - bh - S(7), text=fmt_dur(v), fill=SUB, font=F["tiny"])
+        c.create_text((x0 + x1) / 2, top + bh_max + S(12), text=f"{d:%a}"[:2], fill=TXT if last else DIM,
+                      font=F["tiny_b"] if last else F["tiny"])
+    return c
+
+
+# ----------------------------------------------------------------------------
+# App / website detail window: opened & closed times, every usage session
+# ----------------------------------------------------------------------------
+class DetailWin:
+    """kind: 'app' (e.g. Chrome), 'domain' (google.com), 'host' (calendar.google.com), 'site' (old name based)."""
+    KIND_LABEL = {"app": "app", "domain": "website", "host": "website", "site": "website"}
+
+    def __init__(self, app, kind, name, day):
+        self.app, self.kind, self.name = app, kind, name
+        self.day = dt.date.fromisoformat(day)
+        self.show_all = set()
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title(f"Task Master \u00b7 {name}")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        sh = t.winfo_screenheight()
+        t.geometry(f"{S(500)}x{min(S(720), sh - S(100))}")
+        t.minsize(S(460), S(400))
+        hd = tk.Frame(t, bg=BG)
+        hd.pack(fill="x", padx=S(18), pady=(S(16), S(6)))
+        tk.Label(hd, text=name if len(name) <= 38 else name[:37] + "\u2026", font=F["h1"], fg=TXT,
+                 bg=BG).pack(anchor="w")
+        nav = tk.Frame(hd, bg=BG)
+        nav.pack(fill="x", pady=(S(4), 0))
+        for txt, d in ((G("left"), -1), (G("right"), 1)):
+            b = tk.Label(nav, text=txt, font=F["icon_s"], fg=SUB, bg=SURF2, padx=S(8), pady=S(3), cursor="hand2")
+            b.pack(side="left", padx=(0, S(4)))
+            b.bind("<Button-1>", lambda e, d=d: self.shift(d))
+            pillify(b, SURF2, HOVER, radius=S(6))
+        self.day_lbl = tk.Label(nav, text="", font=F["small_b"], fg=TXT, bg=BG)
+        self.day_lbl.pack(side="left", padx=S(8))
+        tk.Label(nav, text=self.KIND_LABEL.get(kind, ""), font=F["tiny"], fg=DIM, bg=BG).pack(side="right")
+        self.scroll = ScrollArea(t, BG, step=S(24))
+        self.scroll.pack(fill="both", expand=True, padx=S(8), pady=(0, S(10)))
+        self._job = None
+        t.protocol("WM_DELETE_WINDOW", self.close)
+        self.render()
+        t.lift()
+        t.focus_force()
+
+    def close(self):
+        if self._job:
+            try:
+                self.t.after_cancel(self._job)
+            except tk.TclError:
+                pass
+        self.t.destroy()
+
+    def shift(self, d):
+        nd = self.day + dt.timedelta(days=d)
+        if nd <= dt.date.today():
+            self.day = nd
+            self.render()
+
+    # data for this app / website on one day
+    def collect(self, day):
+        st, app = self.app.store, self.app
+        if self.kind == "app":
+            sess = st.sessions(day, app=self.name)
+            cur = app.tracker.cur
+            if cur and cur[0] == self.name and day == dt.date.today().isoformat():
+                sess = sess + [{"app": cur[0], "site": cur[1], "title": cur[2], "start_ts": cur[3],
+                                "end_ts": cur[4], "live": True}]
+            return sess, st.runs(day, self.name), st.app_secs(day, app=self.name)
+        if self.kind == "site":
+            sess = st.sessions(day, site=self.name)
+            return sess, [], st.app_secs(day, site=self.name)
+        key = "dom" if self.kind == "domain" else "host"
+        sess = [x for x in web_sessions(app, day) if x[key] == self.name]
+        return sess, [], sum(x["secs"] for x in sess)
+
+    def render(self):
+        S, app = self.app.S, self.app
+        app.tracker.flush()
+        day = self.day.isoformat()
+        d = self.day
+        self.day_lbl.config(text="Today" if d == dt.date.today() else f"{d:%a}, {d:%b} {d.day}")
+        self.scroll.clear()
+        inner = self.scroll.inner
+        st = app.store
+        sess, runs, total = self.collect(day)
+        color = BLUE if self.kind == "app" else "#14b8a6"
+
+        # ---- summary cards
+        cards = tk.Frame(inner, bg=BG)
+        cards.pack(fill="x", padx=S(6), pady=(S(4), S(6)))
+        first = min([r["open_ts"] for r in runs] + [x["start_ts"] for x in sess], default=None)
+        last_close = max([r["close_ts"] for r in runs if r["close_ts"]] + [x["end_ts"] for x in sess
+                         if not x.get("live")], default=None)
+        still_open = any(r["close_ts"] is None for r in runs) or any(x.get("live") for x in sess)
+        stats = [("Used", fmt_dur_s(total) if total < 3600 else fmt_dur(total)), ("Sessions", str(len(sess)))]
+        if self.kind == "app":
+            stats.append(("Opened", f"{len(runs)}\u00d7"))
+        stats += [("First", fmt_time(first) if first else "\u2013"),
+                  ("Last", "Open now" if still_open else (fmt_time(last_close) if last_close else "\u2013"))]
+        for label, val in stats:
+            fr = tk.Frame(cards, bg=SURF)
+            fr.pack(side="left", fill="x", expand=True, padx=S(2))
+            tk.Label(fr, text=val, font=F["semi"], fg=GREEN if val == "Open now" else TXT, bg=SURF).pack(
+                anchor="w", padx=S(8), pady=(S(7), 0))
+            tk.Label(fr, text=label, font=F["tiny"], fg=SUB, bg=SURF).pack(anchor="w", padx=S(8), pady=(0, S(7)))
+
+        def card(title):
+            app.section(inner, title)
+            fr = tk.Frame(inner, bg=SURF)
+            fr.pack(fill="x", padx=S(8), pady=(0, S(2)))
+            return fr
+
+        # ---- charts
+        if self.kind == "app":
+            hours = st.app_hourly(day, self.name)
+        else:
+            hours = split_by_hour([(x["start_ts"], x["end_ts"]) for x in sess])
+        fr = card("When during the day  (minutes per hour)")
+        chart_hours(fr, app, hours, color, SURF).pack(padx=S(10), pady=S(8))
+
+        fr = card("Timeline" + ("  \u00b7  light = window open, bright = you using it" if self.kind == "app"
+                                else "  \u00b7  when you were on it"))
+        chart_timeline(fr, app, runs, sess, color, SURF, day).pack(padx=S(10), pady=S(8))
+
+        days = [d - dt.timedelta(days=6 - i) for i in range(7)]
+        if self.kind == "app":
+            vals = st.app_week([x.isoformat() for x in days], self.name)
+        elif self.kind == "site":
+            vals = [st.app_secs(x.isoformat(), site=self.name) for x in days]
+        else:
+            key = "dom" if self.kind == "domain" else "host"
+            ws = web_sessions(app, days[0].isoformat(), days[-1].isoformat())
+            vals = [sum(x["secs"] for x in ws if x[key] == self.name and
+                        dt.date.fromtimestamp(x["start_ts"]) == dd) for dd in days]
+        fr = card("Last 7 days")
+        chart_week(fr, app, days, vals, color, SURF).pack(padx=S(10), pady=S(8))
+
+        def row(left, right, sub=None, color=TXT, cmd=None):
+            fr = tk.Frame(inner, bg=SURF, cursor="hand2" if cmd else "")
+            fr.pack(fill="x", padx=S(8), pady=S(2))
+            top = tk.Frame(fr, bg=SURF)
+            top.pack(fill="x", padx=S(10), pady=(S(6), S(6) if not sub else 0))
+            l1 = tk.Label(top, text=left, font=F["body"], fg=color, bg=SURF)
+            l1.pack(side="left")
+            l2 = tk.Label(top, text=right, font=F["small_b"], fg=SUB, bg=SURF)
+            l2.pack(side="right")
+            ws = [fr, top, l1, l2]
+            if sub:
+                l3 = tk.Label(fr, text=sub, font=F["tiny"], fg=DIM, bg=SURF, anchor="w", justify="left",
+                              wraplength=S(420))
+                l3.pack(fill="x", padx=S(10), pady=(S(1), S(6)))
+                ws.append(l3)
+            if cmd:
+                for w in ws:
+                    w.bind("<Button-1>", lambda e: cmd())
+
+        def more(key, n, limit):
+            if n > limit and key not in self.show_all:
+                b = tk.Label(inner, text=f"Show all {n}  \u25be", font=F["small_b"], fg=BLUE, bg=BG, cursor="hand2")
+                b.pack(anchor="w", padx=S(12), pady=(S(2), S(4)))
+                b.bind("<Button-1>", lambda e: (self.show_all.add(key), self.render()))
+
+        # ---- breakdowns
+        if self.kind == "app" and self.name in BROWSER_NAMES:
+            tree = web_tree([x for x in web_sessions(app, day) if x["app"] == self.name])
+            if tree:
+                app.section(inner, f"Websites in {self.name}")
+                for dom, info in tree[:30]:
+                    row(dom, fmt_dur_s(info["secs"]), sub=f"{len(info['hosts'])} part(s) \u00b7 "
+                        + ", ".join(list(info["hosts"])[:3]),
+                        cmd=lambda dom=dom: DetailWin(self.app, "domain", dom, day))
+        if self.kind == "domain":
+            tree = web_tree(sess)
+            hosts = tree[0][1]["hosts"] if tree else {}
+            if hosts:
+                app.section(inner, "Parts of this site (subdomains)")
+                for host, info in sorted(hosts.items(), key=lambda kv: -kv[1]["secs"]):
+                    row(host, fmt_dur_s(info["secs"]), sub=f"{len(info['pages'])} page(s)",
+                        cmd=lambda host=host: DetailWin(self.app, "host", host, day))
+        if self.kind in ("domain", "host"):
+            pages = {}
+            for x in sess:
+                pages[x["page"]] = pages.get(x["page"], 0.0) + x["secs"]
+            if pages:
+                app.section(inner, "Pages you looked at")
+                items = sorted(pages.items(), key=lambda kv: -kv[1])
+                lim = 15 if "pages" not in self.show_all else len(items)
+                for pg, secs in items[:lim]:
+                    row(pg if len(pg) <= 52 else pg[:51] + "\u2026", fmt_dur_s(secs))
+                more("pages", len(items), 15)
+
+        if self.kind == "app":
+            app.section(inner, "Opened  \u2192  closed  (window open on screen)")
+            if not runs:
+                tk.Label(inner, text="No open/close record for this day.", font=F["small"], fg=DIM,
+                         bg=BG).pack(anchor="w", padx=S(10))
+            rr = list(reversed(runs))
+            lim = 8 if "runs" not in self.show_all else len(rr)
+            for r in rr[:lim]:
+                end = r["close_ts"]
+                if end is None:
+                    row(f"{fmt_time_s(r['open_ts'])}  \u2192  still open",
+                        fmt_dur_s(time.time() - r["open_ts"]), color=GREEN)
+                else:
+                    row(f"{fmt_time_s(r['open_ts'])}  \u2192  {fmt_time_s(end)}", fmt_dur_s(end - r["open_ts"]))
+            more("runs", len(rr), 8)
+
+        app.section(inner, "Usage sessions  (you were actively using it)")
+        if not sess:
+            tk.Label(inner, text="No usage recorded for this day.", font=F["small"], fg=DIM, bg=BG).pack(
+                anchor="w", padx=S(10))
+        ss = list(reversed(sess))
+        lim = 10 if "sess" not in self.show_all else len(ss)
+        for x in ss[:lim]:
+            span = f"{fmt_time_s(x['start_ts'])}  \u2013  {'now' if x.get('live') else fmt_time_s(x['end_ts'])}"
+            info = x.get("page") or page_title(x["title"] or "") or ""
+            if self.kind == "app" and x.get("site"):
+                info = f"{x['site']}  \u00b7  {info}" if info and info != x["site"] else x["site"]
+            row(span, fmt_dur_s(x["end_ts"] - x["start_ts"]), sub=info[:140] or None,
+                color=GREEN if x.get("live") else TXT)
+        more("sess", len(ss), 10)
+        tk.Frame(inner, bg=BG, height=S(10)).pack()
+        self.scroll.commit()
+        if self._job:
+            self.t.after_cancel(self._job)
+        self._job = self.t.after(60000, self.render) if d == dt.date.today() else None
+
+
+# ----------------------------------------------------------------------------
+# JSON export: one readable file per day in the  data\  folder
+# ----------------------------------------------------------------------------
+def export_day_json(app, day):
+    st = app.store
+    row = st.day_row(day)
+    active = max(0, row["active_secs"])
+    on = max(0, row["on_secs"])
+    sess = st.sessions(day)
+    runs = st.runs(day)
+    apps = []
+    for name, secs in st.top_apps(day):
+        a_sess = [x for x in sess if x["app"] == name]
+        a_runs = [r for r in runs if r["app"] == name]
+        apps.append({
+            "app": name, "seconds": round(secs), "time": fmt_dur(secs),
+            "sessions_count": len(a_sess), "opened_count": len(a_runs),
+            "opened_closed": [{"opened": iso(r["open_ts"]), "closed": iso(r["close_ts"]),
+                               "seconds": round((r["close_ts"] or time.time()) - r["open_ts"])} for r in a_runs],
+        })
+    sites = [{"site": n, "seconds": round(v), "time": fmt_dur(v),
+              "browsers": {b: round(x) for b, x in st.site_browsers(day, n)}} for n, v in st.top_sites(day)]
+    wsess = web_sessions(app, day)
+    web = [{"domain": dom, "seconds": round(info["secs"]), "time": fmt_dur(info["secs"]),
+            "subdomains": [{"host": h, "seconds": round(hi["secs"]),
+                            "pages": [{"title": pg, "seconds": round(sc)} for pg, sc in
+                                      sorted(hi["pages"].items(), key=lambda kv: -kv[1])]}
+                           for h, hi in sorted(info["hosts"].items(), key=lambda kv: -kv[1]["secs"])]}
+           for dom, info in web_tree(wsess)]
+    a = date_ts(dt.date.fromisoformat(day))
+    tasks = []
+    for t in st.tasks_range(a, a + 86400):
+        r = app.rules.get(t.get("rec_id")) if t.get("rec_id") else None
+        tasks.append({"title": t["title"], "anytime_that_day": bool(t.get("all_day")),
+                      "start": None if t.get("all_day") else iso(t["start_ts"]),
+                      "end": None if t.get("all_day") else iso(t["end_ts"]),
+                      "done": bool(t["done"]), "done_at": iso(t["done_ts"]),
+                      "on_time": bool(t["done"] and t["done_ts"] and t["done_ts"] <= t["end_ts"]),
+                      "repeat": describe_rule(r["kind"], r["mask"], r["mday"]) if r else None})
+    data = {
+        "date": day, "saved_at": iso(time.time()),
+        "pc_on_seconds": round(on), "active_seconds": round(active), "idle_seconds": round(max(0, on - active)),
+        "pc_on": fmt_dur(on), "active": fmt_dur(active), "idle": fmt_dur(max(0, on - active)),
+        "first_use": iso(row["first_ts"]), "last_use": iso(row["last_ts"]),
+        "hourly_active_seconds": [round(v) for v in st.hourly(day)],
+        "apps": apps,
+        "websites": web,
+        "websites_by_tab_name": sites,
+        "usage_sessions": [{"app": x["app"], "site": x["site"] or None, "window_title": x["title"],
+                            "url": x.get("url"),
+                            "start": iso(x["start_ts"]), "end": iso(x["end_ts"]),
+                            "seconds": round(x["end_ts"] - x["start_ts"])} for x in sess],
+        "tasks": tasks,
+    }
+    folder = os.path.join(BASE, "data")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{day}.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------------
+# Settings window
+# ----------------------------------------------------------------------------
+class SettingsWin:
+    def __init__(self, app):
+        self.app = app
+        S = app.S
+        top = self.t = tk.Toplevel(app.root)
+        top.title("Task Master \u00b7 Settings")
+        top.configure(bg=BG)
+        top.resizable(False, True)
+        dark_titlebar(top)
+        self.sa = ScrollArea(top, BG, step=S(24))
+        self.sa.pack(fill="both", expand=True)
+        t = self.sa.inner          # everything goes in a scrollable area (Up/Down/PgUp/PgDn)
+        pad = S(20)
+        tk.Label(t, text="Settings", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(8)))
+        c = app.cfg
+        self.pad = pad
+        app.settings_win = self
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        tk.Label(t, text="GOOGLE CALENDAR", font=F["tiny_b"], fg=DIM, bg=BG).pack(anchor="w", padx=pad,
+                                                                                 pady=(S(8), S(4)))
+        self.gbox = tk.Frame(t, bg=SURF)
+        self.gbox.pack(fill="x", padx=pad)
+        self.render_google()
+
+        def section(txt):
+            tk.Label(t, text=txt.upper(), font=F["tiny_b"], fg=DIM, bg=BG).pack(anchor="w", padx=pad,
+                                                                                pady=(S(12), S(4)))
+
+        def scale(label, lo, hi, val, cmd, res=1, fmt=str):
+            fr = tk.Frame(t, bg=BG)
+            fr.pack(fill="x", padx=pad)
+            top = tk.Frame(fr, bg=BG)
+            top.pack(fill="x")
+            tk.Label(top, text=label, font=F["body"], fg=TXT, bg=BG).pack(side="left")
+            vl = tk.Label(top, text=fmt(val), font=F["small_b"], fg=SUB, bg=BG)
+            vl.pack(side="right")
+
+            def on(v):
+                v = int(float(v))
+                vl.config(text=fmt(v))
+                cmd(v)
+            sc = tk.Scale(fr, from_=lo, to=hi, orient="horizontal", resolution=res, showvalue=False,
+                          bg=BG, fg=TXT, troughcolor=SURF2, highlightthickness=0, bd=0, sliderrelief="flat",
+                          activebackground=BLUE, sliderlength=S(18), width=S(10), command=on, length=S(340))
+            sc.set(val)
+            sc.pack(fill="x", pady=(S(2), S(6)))
+
+        def toggle(label, key, cmd=None):
+            fr = tk.Frame(t, bg=BG)
+            fr.pack(fill="x", padx=pad, pady=S(4))
+            tk.Label(fr, text=label, font=F["body"], fg=TXT, bg=BG, anchor="w", justify="left",
+                     wraplength=S(290)).pack(side="left")
+
+            def on(v):
+                app.set_cfg(key, v)
+                if cmd:
+                    cmd(v)
+            Toggle(fr, app, c.get(key), on, BG).pack(side="right")
+
+        section("Look")
+        scale("Transparency", 30, 100, int(c["alpha"] * 100), lambda v: app.set_alpha(v / 100),
+              fmt=lambda v: f"{v}%")
+        scale("Widget height", 380, 900, c["h"], app.set_height, res=10, fmt=lambda v: f"{v}px")
+        fr = tk.Frame(t, bg=BG)
+        fr.pack(fill="x", padx=pad, pady=S(4))
+        tk.Label(fr, text="Where it sits", font=F["body"], fg=TXT, bg=BG).pack(side="left")
+        chips(fr, app, [("desktop", "Desktop"), ("bottom", "Behind apps"), ("top", "Always on top")],
+              c["pin_mode"], app.set_pin, BG).pack(side="right")
+
+        section("Reminders")
+        fr = tk.Frame(t, bg=BG)
+        fr.pack(fill="x", padx=pad, pady=S(4))
+        tk.Label(fr, text="Remind before start", font=F["body"], fg=TXT, bg=BG).pack(side="left")
+        chips(fr, app, [(0, "Off"), (5, "5m"), (10, "10m"), (15, "15m")], c["pre_notify_min"],
+              lambda v: app.set_cfg("pre_notify_min", v), BG).pack(side="right")
+        toggle("Sounds (notification + congrats chime)", "sound")
+        toggle("Hold pop-ups while a fullscreen game/video is open (sound still plays)", "hold_in_fullscreen")
+
+        section("Screen time")
+        scale("Away after no input for", 30, 600, c["idle_threshold"],
+              lambda v: app.set_cfg("idle_threshold", v), res=30,
+              fmt=lambda v: f"{v // 60}m {v % 60}s" if v % 60 else f"{v // 60}m")
+        toggle("Count fullscreen games / videos as active (controller, watching)", "fullscreen_active")
+
+        section("Notification position on screen")
+        pf = tk.Frame(t, bg=BG)
+        pf.pack(fill="x", padx=pad, pady=S(4))
+        spots = {}
+
+        def paint_pos(sel):
+            for k, l in spots.items():
+                l.config(bg=BLUE if k == sel else SURF2, fg="white" if k == sel else TXT)
+
+        def pick_pos(k):
+            paint_pos(k)
+            app.set_cfg("toast_pos", k)
+        rl = tk.Frame(pf, bg=BG)
+        rl.pack(side="left", fill="y", padx=(0, S(6)))
+        tk.Label(rl, text="Top", font=F["tiny"], fg=SUB, bg=BG).pack(anchor="e", pady=(S(6), 0))
+        tk.Label(rl, text="Bottom", font=F["tiny"], fg=SUB, bg=BG).pack(anchor="e", side="bottom", pady=(0, S(6)))
+        screen = tk.Frame(pf, bg="#0b0c0f", highlightthickness=1, highlightbackground=BORDER)
+        screen.pack(side="left")
+        for r_, vk in enumerate(("t", "b")):
+            for c_, hk in enumerate(("l", "c", "r")):
+                k = vk + hk
+                l = tk.Label(screen, text={"l": "Left", "c": "Centre", "r": "Right"}[hk], font=F["tiny_b"],
+                             width=7, pady=S(3), cursor="hand2")
+                l.grid(row=r_ * 2, column=c_, padx=S(4), pady=(S(4), S(4)) if r_ == 0 else (S(22), S(4)))
+                l.bind("<Button-1>", lambda e, k=k: pick_pos(k))
+                spots[k] = l
+        paint_pos(c.get("toast_pos", "br"))
+        tb = tk.Label(pf, text="Test", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(14), pady=S(5),
+                      cursor="hand2")
+        tb.pack(side="right", anchor="s")
+        tb.bind("<Button-1>", lambda e: app.notifier.notify("Starting in 5 min", "Example task name",
+                                                             "2:00 PM \u2013 3:00 PM", AMBER, "ring"))
+        pillify(tb, SURF2, HOVER)
+
+        section("Privacy")
+        toggle("Hide Task Master from screen recording, screenshots and screen sharing "
+               "(OBS, Game Bar, Discord, Snipping Tool). You still see it.", "hide_capture",
+               lambda v: app.apply_capture())
+
+        section("Updates")
+        uf = tk.Frame(t, bg=BG)
+        uf.pack(fill="x", padx=pad, pady=S(4))
+        tk.Label(uf, text=f"Version {APP_VERSION}", font=F["body"], fg=TXT, bg=BG).pack(side="left")
+        ub = tk.Label(uf, text="Check for updates", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
+                      cursor="hand2")
+        ub.pack(side="right")
+        ub.bind("<Button-1>", lambda e: app.updater.check(True))
+        pillify(ub, SURF2, HOVER)
+        toggle("Check for updates automatically (when Task Master starts, then every 6 hours)", "auto_update")
+
+        section("System")
+        toggle("Start with Windows", "startup", set_startup)
+        fr = tk.Frame(t, bg=BG)
+        fr.pack(fill="x", padx=pad, pady=(S(10), pad))
+        ob = tk.Label(fr, text="Open data folder", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12),
+                      pady=S(5), cursor="hand2")
+        ob.pack(side="left")
+        ob.bind("<Button-1>", lambda e: app.open_folder())
+        pillify(ob, SURF2, HOVER)
+        tk.Label(fr, text=f"{APP_NAME} {APP_VERSION}", font=F["tiny"], fg=DIM, bg=BG).pack(side="right")
+        top.update_idletasks()
+        w = t.winfo_reqwidth()
+        h = min(t.winfo_reqheight(), top.winfo_screenheight() - S(120))
+        self.sa.c.config(width=w)
+        top.geometry(f"{w}x{h}")
+        top.lift()
+        top.focus_force()
+
+    def close(self):
+        if self.app.settings_win is self:
+            self.app.settings_win = None
+        self.t.destroy()
+
+    def render_google(self):
+        app, S = self.app, self.app.S
+        g = app.gsync
+        box = self.gbox
+        for ch in box.winfo_children():
+            ch.destroy()
+        inner = tk.Frame(box, bg=SURF)
+        inner.pack(fill="x", padx=S(14), pady=S(12))
+        if g.signed_in:
+            av = tk.Label(inner, bg=SURF, bd=0)
+            avatar_label(av, app, g.photo, S(44), SURF, g.state.get("name") or g.state.get("email", ""))
+            av.pack(side="left", padx=(0, S(12)))
+            info = tk.Frame(inner, bg=SURF)
+            info.pack(side="left", fill="x", expand=True)
+            tk.Label(info, text=g.state.get("name") or "Google account", font=F["semi"], fg=TXT, bg=SURF,
+                     anchor="w").pack(fill="x")
+            tk.Label(info, text=g.state.get("email", ""), font=F["small"], fg=SUB, bg=SURF, anchor="w").pack(fill="x")
+            self.gstatus = tk.Label(info, text=g.status or "Signed in", font=F["tiny"], fg=GREEN if "Synced" in
+                                    (g.status or "") else SUB, bg=SURF, anchor="w")
+            self.gstatus.pack(fill="x", pady=(S(2), 0))
+            btns = tk.Frame(box, bg=SURF)
+            btns.pack(fill="x", padx=S(14), pady=(0, S(12)))
+            b1 = tk.Label(btns, text="Sync now", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
+                          cursor="hand2")
+            b1.pack(side="left")
+            b1.bind("<Button-1>", lambda e: (setattr(g, "next_try", 0), g.sync()))
+            pillify(b1, SURF2, HOVER)
+            b2 = tk.Label(btns, text="Sign out", font=F["small_b"], bg=SURF2, fg=RED, padx=S(12), pady=S(5),
+                          cursor="hand2")
+            b2.pack(side="left", padx=S(6))
+            b2.bind("<Button-1>", lambda e: g.logout())
+            pillify(b2, SURF2, HOVER)
+            tk.Label(btns, text="Calendar: \u201cTask Master\u201d", font=F["tiny"], fg=DIM, bg=SURF).pack(side="right")
+        else:
+            tk.Label(inner, text="Sync your tasks with Google Calendar", font=F["semi"], fg=TXT, bg=SURF,
+                     anchor="w").pack(fill="x")
+            tk.Label(inner, text="Tasks appear in a \u201cTask Master\u201d calendar on your phone and the web; "
+                                 "changes made there come back here.", font=F["small"], fg=SUB, bg=SURF,
+                     anchor="w", justify="left", wraplength=S(360)).pack(fill="x", pady=(S(2), S(10)))
+            row = tk.Frame(inner, bg=SURF)
+            row.pack(fill="x")
+            if g.login_busy:
+                tk.Label(row, text=g.status, font=F["small"], fg=AMBER, bg=SURF).pack(side="left")
+                cb = tk.Label(row, text="Cancel", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
+                              cursor="hand2")
+                cb.pack(side="right")
+                cb.bind("<Button-1>", lambda e: g.cancel_login())
+                pillify(cb, SURF2, HOVER)
+            else:
+                gb = tk.Label(row, text="  G   Sign in with Google  ", font=F["semi"], bg="#ffffff", fg="#1f1f1f",
+                              padx=S(14), pady=S(7), cursor="hand2")
+                gb.pack(side="left")
+                gb.bind("<Button-1>", lambda e: (g.login(), self.render_google()))
+                pillify(gb, "#ffffff", "#e8eaed", radius=S(18))
+                if g.status:
+                    tk.Label(row, text=g.status, font=F["tiny"], fg=RED if "fail" in g.status.lower() or
+                             "refused" in g.status.lower() or "expired" in g.status.lower() else SUB, bg=SURF,
+                             wraplength=S(160), justify="left").pack(side="left", padx=S(10))
+
+    def light_update(self):
+        try:
+            if getattr(self, "gstatus", None) and self.gstatus.winfo_exists():
+                st = self.app.gsync.status or ""
+                self.gstatus.config(text=st, fg=GREEN if st.startswith("Synced") else (AMBER if "Sync" in st else SUB))
+        except tk.TclError:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# First start: privacy notice + choices (nothing runs at Windows start-up unless you say so)
+# ----------------------------------------------------------------------------
+POLICY_VERSION = 1
+POLICY_TEXT = """Task Master keeps everything on this PC.
+
+WHAT IT RECORDS (only on this computer)
+\u2022 Your tasks and reminders.
+\u2022 Screen time: which app is in front, its window title, and when you use the keyboard/mouse (to tell active from idle time).
+\u2022 Websites: the page titles from your browser window, matched to web addresses from your browser's own history file on this PC, so sites can be grouped by domain. History is only read, never changed.
+\u2022 Saved in:  %APPDATA%\\Task Master  (database + one JSON file per day). Nothing is uploaded.
+
+WHAT IT SENDS OVER THE INTERNET
+\u2022 Only if you sign in with Google: your tasks go to a calendar called "Task Master" in your Google Calendar, and changes made there come back. Your Google sign-in is stored encrypted for your Windows account only. Sign out any time in Settings.
+\u2022 Update check: asks GitHub (github.com/sasindu-udantha/Task_master) if a newer version exists. No personal data is sent.
+
+YOUR CONTROL
+\u2022 Start with Windows is OFF unless you turn it on (below or in Settings).
+\u2022 You can hide Task Master from screen recording in Settings \u2192 Privacy.
+\u2022 Uninstall from Windows Settings \u2192 Apps. You will be asked whether to keep or delete your data.
+"""
+
+
+class WelcomeDialog:
+    def __init__(self, app):
+        self.app = app
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title(f"Welcome to {APP_NAME}")
+        t.configure(bg=BG)
+        t.resizable(False, False)
+        dark_titlebar(t)
+        t.protocol("WM_DELETE_WINDOW", self.decline)
+        pad = S(22)
+        top = tk.Frame(t, bg=BG)
+        top.pack(fill="x", padx=pad, pady=(pad, S(10)))
+        self.logo = app.logo_img(56)
+        if self.logo:
+            tk.Label(top, image=self.logo, bg=BG).pack(side="left", padx=(0, S(14)))
+        tf = tk.Frame(top, bg=BG)
+        tf.pack(side="left")
+        tk.Label(tf, text=f"Welcome to {APP_NAME}", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
+        tk.Label(tf, text="Please read how your data is handled.", font=F["small"], fg=SUB, bg=BG).pack(anchor="w")
+        box = tk.Frame(t, bg=SURF)
+        box.pack(fill="both", padx=pad)
+        txt = tk.Text(box, width=64, height=18, bg=SURF, fg=TXT, font=F["small"], relief="flat", bd=0,
+                      wrap="word", padx=S(14), pady=S(12), highlightthickness=0, cursor="arrow")
+        txt.insert("1.0", POLICY_TEXT)
+        txt.config(state="disabled")
+        txt.pack(fill="both")
+        opts = tk.Frame(t, bg=BG)
+        opts.pack(fill="x", padx=pad, pady=(S(14), 0))
+        self.startup = False
+        self.autoupd = True
+
+        def opt(label, val, setter):
+            fr = tk.Frame(opts, bg=BG)
+            fr.pack(fill="x", pady=S(4))
+            tk.Label(fr, text=label, font=F["body"], fg=TXT, bg=BG).pack(side="left")
+            Toggle(fr, app, val, setter, BG).pack(side="right")
+        opt("Start Task Master when Windows starts", False, lambda v: setattr(self, "startup", v))
+        opt("Check for updates automatically", True, lambda v: setattr(self, "autoupd", v))
+        br = tk.Frame(t, bg=BG)
+        br.pack(fill="x", padx=pad, pady=(S(16), pad))
+        ok = tk.Label(br, text="Accept & continue", font=F["semi"], bg=GREEN, fg="#06210f", padx=S(20),
+                      pady=S(8), cursor="hand2")
+        ok.pack(side="right")
+        ok.bind("<Button-1>", lambda e: self.accept())
+        pillify(ok, GREEN, "#34d872", radius=S(8))
+        no = tk.Label(br, text="Decline & quit", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8),
+                      cursor="hand2")
+        no.pack(side="right", padx=S(8))
+        no.bind("<Button-1>", lambda e: self.decline())
+        pillify(no, SURF2, HOVER, radius=S(8))
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{max(10, (t.winfo_screenheight() - h) // 2 - 30)}")
+        t.attributes("-topmost", True)
+        t.lift()
+        t.focus_force()
+        t.grab_set()
+
+    def accept(self):
+        app = self.app
+        app.cfg["policy_accepted"] = POLICY_VERSION
+        app.cfg["startup"] = self.startup
+        app.cfg["auto_update"] = self.autoupd
+        save_cfg(app.cfg)
+        set_startup(self.startup)
+        self.t.grab_release()
+        self.t.destroy()
+        app.notifier.notify(APP_NAME, "You're all set", "Right-click the widget for Settings \u2014 sign in with "
+                            "Google there to sync your calendar.", NV, "check")
+
+    def decline(self):
+        self.t.grab_release()
+        self.app.quit()
+
+
+# ----------------------------------------------------------------------------
+# Small HTTP helper (stdlib only)
+# ----------------------------------------------------------------------------
+def http_json(url, method="GET", data=None, headers=None, form=False, timeout=20):
+    """-> (status, parsed json or None). Never raises for HTTP errors."""
+    h = {"User-Agent": f"TaskMaster/{APP_VERSION}", "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        if form:
+            body = urlencode(data).encode()
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            body = json.dumps(data).encode()
+            h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"null")
+        except Exception:
+            return e.code, None
+
+
+def http_bytes(url, timeout=20, progress=None, dest=None):
+    req = urllib.request.Request(url, headers={"User-Agent": f"TaskMaster/{APP_VERSION}",
+                                               "Accept": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        out = open(dest, "wb") if dest else None
+        chunks = []
+        try:
+            while True:
+                b = r.read(65536)
+                if not b:
+                    break
+                got += len(b)
+                if out:
+                    out.write(b)
+                else:
+                    chunks.append(b)
+                if progress:
+                    progress(got, total)
+        finally:
+            if out:
+                out.close()
+        return b"".join(chunks) if not dest else None
+
+
+# ----------------------------------------------------------------------------
+# Windows DPAPI: the Google sign-in is encrypted so only your Windows account can read it
+# ----------------------------------------------------------------------------
+def _dpapi(data, protect):
+    if not IS_WIN:
+        return data
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    crypt32 = ctypes.WinDLL("crypt32")
+    buf = ctypes.create_string_buffer(data, len(data))
+    inp = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB()
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if not fn(ctypes.byref(inp), None, None, None, None, 0x1, ctypes.byref(out)):   # UI_FORBIDDEN
+        raise OSError("DPAPI failed")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out.pbData)
+
+
+def _client():
+    """OAuth client for an installed (desktop) app. Google treats these as public; an override file
+    'google_client.json' in the data folder is used if present."""
+    for p in (os.path.join(BASE, "google_client.json"), os.path.join(RES_DIR, "google_client.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                j = json.load(f)
+            j = j.get("installed", j)
+            if j.get("client_id"):
+                return j["client_id"], j.get("client_secret", "")
+        except Exception:
+            pass
+    k = b"TaskMaster-desktop"
+    raw = base64.b64decode(_OC)
+    j = json.loads(bytes(c ^ k[i % len(k)] for i, c in enumerate(raw)))
+    return j["client_id"], j["client_secret"]
+
+
+_OC = "L0MQByQEHQA6G0lGX1NJQllAZFNHW31ZQUJSXxgSFRUNFg0GYgZDGTwKSxsGGkULExEAFx9JJwIQDnwIXRUVAl5KAhwEEwMVIRIWGS4OHQAAHFlKBhwGVkNQdgIfAigPBysWF04WAAdJTk9SEy4wOB05XkcKNGMeLzUIA18gZzQsHnwSRy00IXwUNDYuAAFSKQ=="
+
+GOOGLE_SCOPES = "openid email profile https://www.googleapis.com/auth/calendar.app.created"
+GCAL = "https://www.googleapis.com/calendar/v3"
+
+
+def make_avatar(app, raw, size, bg, name=""):
+    """Round profile photo (antialiased). Falls back to a coloured circle with the first letter."""
+    try:
+        from PIL import Image, ImageDraw, ImageTk
+        import io
+        im = Image.open(io.BytesIO(raw)).convert("RGB") if raw else None
+        big = size * 4
+        canvas = Image.new("RGB", (big, big), _rgb(bg))
+        mask = Image.new("L", (big, big), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+        if im is None:
+            raise ValueError
+        canvas.paste(im.resize((big, big), Image.LANCZOS), (0, 0), mask)
+        return ImageTk.PhotoImage(canvas.resize((size, size), Image.LANCZOS))
+    except Exception:
+        return aa_shape(size, size, size / 2, PURPLE, bg)
+
+
+def avatar_label(lbl, app, photo, size, bg, name):
+    """Show the profile photo, or a coloured circle with the first letter of the name."""
+    img = make_avatar(app, photo, size, bg, name)
+    is_photo = not isinstance(img, tk.PhotoImage) or photo is not None
+    letter = (name or "?").strip()[:1].upper()
+    try:
+        from PIL import ImageTk  # noqa: F401
+        has_pil = True
+    except Exception:
+        has_pil = False
+    if photo is not None and has_pil:
+        lbl.config(image=img, text="")
+    else:
+        lbl.config(image=img, text=letter, compound="center", fg="white",
+                   font=(F["semi"][0], max(7, int(size / app.sc / 2.6)), "bold"))
+    lbl._img = img
+
+
+# ----------------------------------------------------------------------------
+# Google Calendar two-way sync
+#   * your tasks <-> a calendar named "Task Master" in your Google account
+#   * network work runs in a background thread; the database is only touched on the UI thread
+#   * syncs a few seconds after you change something, every 5 min otherwise,
+#     and retries every minute while offline (cheap: one small request)
+# ----------------------------------------------------------------------------
+class GoogleSync:
+    def __init__(self, app):
+        self.app = app
+        self.q = queue.Queue()
+        self.busy = False
+        self.login_busy = False
+        self.login_cancel = threading.Event()
+        self.state = {}             # refresh_token, access_token, expires, email, name, picture, cal_id, sync_token
+        self.photo = None           # raw bytes of the profile picture
+        self.status = ""
+        self.last_ok = 0.0
+        self.next_try = time.time() + 8
+        self.fail = 0
+        self._load()
+
+    # ---- token file (encrypted)
+    def _load(self):
+        try:
+            with open(TOKEN_PATH, "rb") as f:
+                blob = _dpapi(f.read(), False)
+            d = json.loads(blob)
+            self.photo = base64.b64decode(d.pop("photo_b64", "") or b"") or None
+            self.state = d
+        except FileNotFoundError:
+            pass
+        except Exception:
+            log("token load failed: " + traceback.format_exc())
+
+    def _save(self):
+        d = dict(self.state)
+        d["photo_b64"] = base64.b64encode(self.photo or b"").decode()
+        tmp = TOKEN_PATH + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(_dpapi(json.dumps(d).encode(), True))
+        os.replace(tmp, TOKEN_PATH)
+
+    @property
+    def signed_in(self):
+        return bool(self.state.get("refresh_token"))
+
+    # ---- sign in (system browser + loopback, PKCE)
+    def login(self):
+        if self.login_busy:
+            return
+        self.login_busy = True
+        self.login_cancel.clear()
+        self.status = "Waiting for you to sign in in your browser\u2026"
+        threading.Thread(target=self._login_worker, daemon=True).start()
+
+    def cancel_login(self):
+        self.login_cancel.set()
+
+    def _login_worker(self):
+        try:
+            cid, csec = _client()
+            verifier = secrets.token_urlsafe(64)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+            st = secrets.token_urlsafe(16)
+            result = {}
+
+            class H(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    q = parse_qs(urlparse(self.path).query)
+                    if "code" in q or "error" in q:
+                        result.update({k: v[0] for k, v in q.items()})
+                    ok = "code" in q and q.get("state", [""])[0] == st
+                    page = ("<h2>Signed in to Task Master \u2714</h2><p>You can close this tab and go back to the app.</p>"
+                            if ok else "<h2>Sign-in was not completed</h2><p>You can close this tab and try again.</p>")
+                    body = ("<!doctype html><meta charset=utf-8><title>Task Master</title><body style=\"font-family:"
+                            "Segoe UI,sans-serif;background:#121418;color:#eceff4;display:flex;align-items:center;"
+                            "justify-content:center;height:90vh;text-align:center\"><div>" + page + "</div>").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *a):
+                    pass
+            srv = HTTPServer(("127.0.0.1", 0), H)
+            srv.timeout = 0.5
+            redirect = f"http://127.0.0.1:{srv.server_address[1]}"
+            url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+                "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": GOOGLE_SCOPES,
+                "code_challenge": challenge, "code_challenge_method": "S256", "state": st,
+                "access_type": "offline", "prompt": "consent select_account"})
+            webbrowser.open(url)
+            t_end = time.time() + 300
+            while not result and time.time() < t_end and not self.login_cancel.is_set():
+                srv.handle_request()
+            srv.server_close()
+            if not result:
+                self.q.put(("login_fail", "Sign-in cancelled or timed out."))
+                return
+            if result.get("state") != st or "code" not in result:
+                self.q.put(("login_fail", "Google did not finish the sign-in (" + result.get("error", "?") + ")."))
+                return
+            code, tok = http_json("https://oauth2.googleapis.com/token", "POST", {
+                "code": result["code"], "client_id": cid, "client_secret": csec, "redirect_uri": redirect,
+                "grant_type": "authorization_code", "code_verifier": verifier}, form=True)
+            if code != 200 or not tok or "refresh_token" not in tok:
+                self.q.put(("login_fail", f"Google refused the sign-in ({code})."))
+                return
+            hdr = {"Authorization": "Bearer " + tok["access_token"]}
+            _, info = http_json("https://openidconnect.googleapis.com/v1/userinfo", headers=hdr)
+            info = info or {}
+            pic = None
+            if info.get("picture"):
+                try:
+                    pic = http_bytes(re.sub(r"=s\\d+(-c)?$", "", info["picture"]) + "=s128-c")
+                except Exception:
+                    pic = None
+            self.q.put(("login_ok", tok, info, pic))
+        except Exception as e:
+            log(traceback.format_exc())
+            self.q.put(("login_fail", f"Sign-in failed: {e}"))
+
+    def logout(self):
+        tok = self.state.get("refresh_token")
+        self.state, self.photo = {}, None
+        try:
+            os.remove(TOKEN_PATH)
+        except OSError:
+            pass
+        st = self.app.store
+        st.db.execute("UPDATE tasks SET gid=NULL, gupdated=NULL, dirty=1")
+        st.db.execute("DELETE FROM gdeleted")
+        st.db.commit()
+        self.status = "Signed out"
+        if tok:
+            threading.Thread(target=lambda: http_json("https://oauth2.googleapis.com/revoke", "POST",
+                                                      {"token": tok}, form=True), daemon=True).start()
+        self.app.google_changed()
+
+    # ---- periodic driver (called from the UI loop every 2 s)
+    def tick(self):
+        while True:
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                break
+            self._handle(msg)
+        if not self.signed_in or self.busy:
+            return
+        now = time.time()
+        changed = self.app.store.changed_at > self.last_start if hasattr(self, "last_start") else True
+        due = now >= self.next_try and (changed and now - self.app.store.changed_at > 3 or now - self.last_ok >= 300)
+        if due:
+            self.sync()
+
+    def sync(self):
+        if self.busy or not self.signed_in:
+            return
+        st = self.app.store
+        self.busy = True
+        self.last_start = time.time()
+        push = [dict(r) for r in st.db.execute("SELECT * FROM tasks WHERE dirty=1")]
+        dels = [r[0] for r in st.db.execute("SELECT gid FROM gdeleted")]
+        job = {"state": dict(self.state), "push": push, "dels": dels}
+        self.status = "Syncing\u2026"
+        self.app.google_changed(light=True)
+        threading.Thread(target=self._sync_worker, args=(job,), daemon=True).start()
+
+    def _token(self, state):
+        if state.get("access_token") and state.get("expires", 0) > time.time() + 60:
+            return state["access_token"]
+        cid, csec = _client()
+        code, tok = http_json("https://oauth2.googleapis.com/token", "POST", {
+            "client_id": cid, "client_secret": csec, "refresh_token": state["refresh_token"],
+            "grant_type": "refresh_token"}, form=True)
+        if code == 400 and tok and tok.get("error") == "invalid_grant":
+            raise PermissionError("signed out by Google")
+        if code != 200 or not tok:
+            raise ConnectionError(f"token refresh {code}")
+        state["access_token"] = tok["access_token"]
+        state["expires"] = time.time() + int(tok.get("expires_in", 3600))
+        return state["access_token"]
+
+    @staticmethod
+    def event_body(t):
+        body = {"summary": t["title"],
+                "extendedProperties": {"private": {"tm_done": "1" if t["done"] else "0", "tm_app": "taskmaster"}},
+                "colorId": "10" if t["done"] else None}
+        if t.get("all_day"):
+            d = dt.date.fromtimestamp(t["start_ts"])
+            body["start"] = {"date": d.isoformat(), "dateTime": None}
+            body["end"] = {"date": (d + dt.timedelta(days=1)).isoformat(), "dateTime": None}
+        else:
+            body["start"] = {"dateTime": dt.datetime.fromtimestamp(t["start_ts"]).astimezone().isoformat(),
+                             "date": None}
+            body["end"] = {"dateTime": dt.datetime.fromtimestamp(t["end_ts"]).astimezone().isoformat(),
+                           "date": None}
+        return body
+
+    def _sync_worker(self, job):
+        state = job["state"]
+        res = {"pushed": [], "deleted": [], "items": [], "full": False, "error": None, "auth": False}
+        try:
+            tk_ = self._token(state)
+            H = {"Authorization": "Bearer " + tk_}
+            cal = state.get("cal_id")
+            if cal:
+                code, _ = http_json(f"{GCAL}/calendars/{quote(cal, safe='')}", headers=H)
+                if code == 404:
+                    cal = None
+            if not cal:
+                tz = time.tzname[0]
+                try:
+                    import zoneinfo  # noqa
+                    tz = dt.datetime.now().astimezone().tzinfo.key  # type: ignore
+                except Exception:
+                    tz = None
+                body = {"summary": "Task Master", "description": "Tasks from the Task Master app"}
+                if tz:
+                    body["timeZone"] = tz
+                code, c = http_json(f"{GCAL}/calendars", "POST", body, headers=H)
+                if code == 400 and "timeZone" in body:
+                    body.pop("timeZone")
+                    code, c = http_json(f"{GCAL}/calendars", "POST", body, headers=H)
+                if code not in (200, 201):
+                    raise ConnectionError(f"create calendar {code}")
+                cal = c["id"]
+                state["cal_id"] = cal
+                state.pop("sync_token", None)
+                res["full"] = True
+            base = f"{GCAL}/calendars/{quote(cal, safe='')}/events"
+            for gid in job["dels"]:
+                code, _ = http_json(f"{base}/{quote(gid, safe='')}", "DELETE", headers=H)
+                if code in (200, 204, 404, 410):
+                    res["deleted"].append(gid)
+            for t in job["push"]:
+                body = self.event_body(t)
+                ev, code = None, 0
+                if t.get("gid") and not res["full"]:
+                    code, ev = http_json(f"{base}/{quote(t['gid'], safe='')}", "PATCH", body, headers=H)
+                if not ev or code not in (200, 201):
+                    clean = {k: v for k, v in body.items() if v is not None}
+                    clean["start"] = {k: v for k, v in body["start"].items() if v}
+                    clean["end"] = {k: v for k, v in body["end"].items() if v}
+                    code, ev = http_json(base, "POST", clean, headers=H)
+                if code in (200, 201) and ev:
+                    res["pushed"].append((t["id"], ev["id"], ev.get("updated"), t.get("lupdated") or 0))
+                elif code in (401, 403):
+                    raise PermissionError(f"push {code}")
+            # pull changes made in Google Calendar
+            tokn = state.get("sync_token")
+            params = {"singleEvents": "true", "showDeleted": "true", "maxResults": "2500"}
+            if tokn:
+                params["syncToken"] = tokn
+            else:
+                res["full"] = True
+            page = None
+            while True:
+                q = dict(params)
+                if page:
+                    q["pageToken"] = page
+                code, data = http_json(base + "?" + urlencode(q), headers=H)
+                if code == 410:                         # token expired -> full resync
+                    params.pop("syncToken", None)
+                    res["full"] = True
+                    res["items"] = []
+                    page = None
+                    continue
+                if code != 200 or data is None:
+                    raise ConnectionError(f"list {code}")
+                res["items"] += data.get("items", [])
+                page = data.get("nextPageToken")
+                if not page:
+                    state["sync_token"] = data.get("nextSyncToken")
+                    break
+        except PermissionError as e:
+            res["error"] = str(e)
+            res["auth"] = True
+        except Exception as e:
+            res["error"] = f"{type(e).__name__}: {e}"
+        res["state"] = state
+        self.q.put(("sync_done", res))
+
+    @staticmethod
+    def _parse_time(x):
+        if not x:
+            return None, False
+        if x.get("date"):
+            d = dt.date.fromisoformat(x["date"])
+            return date_ts(d), True
+        s = x.get("dateTime")
+        if not s:
+            return None, False
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp(), False
+
+    def _handle(self, msg):
+        kind = msg[0]
+        app, st = self.app, self.app.store
+        if kind == "login_fail":
+            self.login_busy = False
+            self.status = msg[1]
+            app.google_changed()
+        elif kind == "login_ok":
+            _, tok, info, pic = msg
+            self.login_busy = False
+            old_cal = self.state.get("cal_id") if self.state.get("email") == info.get("email") else None
+            self.state = {"refresh_token": tok["refresh_token"], "access_token": tok["access_token"],
+                          "expires": time.time() + int(tok.get("expires_in", 3600)),
+                          "email": info.get("email", ""), "name": info.get("name", ""), "cal_id": old_cal}
+            self.photo = pic
+            self._save()
+            st.db.execute("UPDATE tasks SET dirty=1 WHERE gid IS NULL")
+            st.db.commit()
+            self.status = "Signed in"
+            self.next_try = 0
+            app.google_changed()
+            app.notifier.notify("Google Calendar", f"Signed in as {info.get('name') or info.get('email')}",
+                                "Your tasks will sync with the \u201cTask Master\u201d calendar.", BLUE, "cal")
+            self.sync()
+        elif kind == "sync_done":
+            res = msg[1]
+            self.busy = False
+            if res.get("auth"):
+                self.status = "Google sign-in expired \u2014 please sign in again"
+                self.state = {}
+                try:
+                    os.remove(TOKEN_PATH)
+                except OSError:
+                    pass
+                app.google_changed()
+                return
+            # keep cal / tokens even after a partial failure
+            new_state = res["state"]
+            if self.signed_in:
+                self.state.update({k: new_state.get(k) for k in ("access_token", "expires", "cal_id", "sync_token")})
+                self._save()
+            changed = self.apply(res)
+            if res["error"]:
+                self.fail += 1
+                self.next_try = time.time() + min(600, 60 * self.fail)
+                self.status = "Offline \u2014 will sync when you're connected" if "URLError" in res["error"] or \
+                    "timed out" in res["error"] or "ConnectionError" in res["error"] else "Sync problem: " + res["error"]
+                log("sync: " + res["error"])
+            else:
+                self.fail = 0
+                self.last_ok = time.time()
+                self.next_try = time.time() + 5
+                self.status = "Synced " + fmt_time(time.time())
+            if changed:
+                app.refresh_all()
+            app.google_changed(light=True)
+
+    def apply(self, res):
+        st = self.app.store
+        db = st.db
+        changed = False
+        for gid in res["deleted"]:
+            db.execute("DELETE FROM gdeleted WHERE gid=?", (gid,))
+        for tid, gid, upd, lup in res["pushed"]:
+            row = db.execute("SELECT lupdated FROM tasks WHERE id=?", (tid,)).fetchone()
+            if row is None:                              # deleted locally while syncing
+                db.execute("INSERT OR IGNORE INTO gdeleted VALUES(?)", (gid,))
+                continue
+            still_dirty = 1 if (row[0] or 0) > lup else 0
+            db.execute("UPDATE tasks SET gid=?, gupdated=?, dirty=? WHERE id=?", (gid, upd, still_dirty, tid))
+        pushed_ids = {g: u for _, g, u, _ in res["pushed"]}
+        for ev in res["items"]:
+            gid = ev["id"]
+            if pushed_ids.get(gid) and pushed_ids[gid] == ev.get("updated"):
+                continue                                 # our own change coming back
+            row = db.execute("SELECT * FROM tasks WHERE gid=?", (gid,)).fetchone()
+            if ev.get("status") == "cancelled":
+                if row is not None:
+                    db.execute("DELETE FROM tasks WHERE id=?", (row["id"],))
+                    changed = True
+                continue
+            if row is not None and row["dirty"]:
+                continue                                 # changed here too: this PC wins, pushed next
+            if row is not None and row["gupdated"] == ev.get("updated"):
+                continue
+            s0, ad = self._parse_time(ev.get("start"))
+            e0, _ = self._parse_time(ev.get("end"))
+            if s0 is None:
+                continue
+            if ad:
+                e0 = s0 + 86399
+            if e0 is None or e0 <= s0:
+                e0 = s0 + 3600
+            title = ev.get("summary") or "(No title)"
+            done = (ev.get("extendedProperties", {}).get("private", {}).get("tm_done") == "1")
+            if row is None:
+                db.execute("INSERT INTO tasks(title,start_ts,end_ts,created,all_day,done,done_ts,gid,gupdated,dirty)"
+                           " VALUES(?,?,?,?,?,?,?,?,?,0)", (title, s0, e0, time.time(), 1 if ad else 0,
+                                                            1 if done else 0, time.time() if done else None,
+                                                            gid, ev.get("updated")))
+            else:
+                moved = abs((row["start_ts"] or 0) - s0) > 1 or abs((row["end_ts"] or 0) - e0) > 1
+                db.execute("UPDATE tasks SET title=?, start_ts=?, end_ts=?, all_day=?, done=?, done_ts=?, "
+                           "gupdated=?, dirty=0" + (", n_pre=0, n_start=0, n_end=0" if moved else "") +
+                           " WHERE id=?", (title, s0, e0, 1 if ad else 0, 1 if done else 0,
+                                           (row["done_ts"] or time.time()) if done else None, ev.get("updated"),
+                                           row["id"]))
+            changed = True
+        db.commit()
+        return changed
+
+
+# ----------------------------------------------------------------------------
+# Updates from GitHub Releases
+#   on start (and every 6 h) ask GitHub for the latest release; if it is newer, offer it.
+#   The installer is checked against the SHA-256 published with the release before it runs.
+# ----------------------------------------------------------------------------
+def vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0")[:4])
+
+
+class Updater:
+    def __init__(self, app):
+        self.app = app
+        self.q = queue.Queue()
+        self.busy = False
+        self.last = 0.0
+        self.dialog = None
+
+    def check(self, manual=False):
+        if self.busy:
+            return
+        self.busy = True
+        self.last = time.time()
+        threading.Thread(target=self._worker, args=(manual,), daemon=True).start()
+
+    def _worker(self, manual):
+        try:
+            code, rel = http_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                  headers={"Accept": "application/vnd.github+json"}, timeout=15)
+            if code != 200 or not rel:
+                self.q.put(("none", manual, "Couldn't reach GitHub." if code != 404 else "No releases yet."))
+                return
+            ver = (rel.get("tag_name") or "").lstrip("vV")
+            setup = next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".exe")), None)
+            sums = next((a for a in rel.get("assets", []) if "sha256" in a["name"].lower()), None)
+            if vtuple(ver) > vtuple(APP_VERSION) and setup:
+                self.q.put(("found", manual, {"version": ver, "notes": rel.get("body") or "",
+                                              "url": setup["browser_download_url"], "name": setup["name"],
+                                              "size": setup.get("size", 0),
+                                              "sums": sums["browser_download_url"] if sums else None,
+                                              "page": rel.get("html_url")}))
+            else:
+                self.q.put(("none", manual, f"You have the latest version ({APP_VERSION})."))
+        except Exception as e:
+            self.q.put(("none", manual, "Couldn't check for updates (offline?)."))
+
+    def tick(self):
+        while True:
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                break
+            kind, manual, data = msg
+            self.busy = False
+            if kind == "found":
+                if manual or data["version"] != self.app.cfg.get("skip_version"):
+                    if not (self.dialog and self.dialog.t.winfo_exists()):
+                        self.dialog = UpdateDialog(self.app, data)
+            elif manual:
+                self.app.notifier.notify("Updates", data, "", BLUE, "check", sound=False)
+        if self.app.cfg.get("auto_update", True) and time.time() - self.last > 6 * 3600 and not self.busy:
+            self.check(False)
+
+
+class UpdateDialog:
+    def __init__(self, app, info):
+        self.app, self.info = app, info
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title(f"{APP_NAME} update")
+        t.configure(bg=BG)
+        t.resizable(False, False)
+        dark_titlebar(t)
+        pad = S(22)
+        top = tk.Frame(t, bg=BG)
+        top.pack(fill="x", padx=pad, pady=(pad, S(8)))
+        self.logo = app.logo_img(48)
+        if self.logo:
+            tk.Label(top, image=self.logo, bg=BG).pack(side="left", padx=(0, S(14)))
+        tf = tk.Frame(top, bg=BG)
+        tf.pack(side="left")
+        tk.Label(tf, text="A new version is ready", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
+        tk.Label(tf, text=f"{APP_NAME} {info['version']}   \u00b7   you have {APP_VERSION}", font=F["small"], fg=SUB,
+                 bg=BG).pack(anchor="w")
+        notes = (info["notes"] or "Improvements and fixes.").strip()
+        notes = re.sub(r"(?m)^#+\s*", "", notes)
+        notes = re.sub(r"(?m)^\s*[-*]\s+", "\u2022 ", notes)
+        notes = re.sub(r"\*\*(.+?)\*\*", r"\1", notes)
+        notes = re.sub(r"\n{3,}", "\n\n", notes)
+        lines = notes.splitlines()[:14]
+        box = tk.Frame(t, bg=SURF)
+        box.pack(fill="x", padx=pad, pady=(S(6), 0))
+        tk.Label(box, text="\n".join(lines), font=F["small"], fg=TXT, bg=SURF, justify="left", anchor="w",
+                 wraplength=S(420)).pack(fill="x", padx=S(14), pady=S(12))
+        self.msg = tk.Label(t, text="", font=F["small"], fg=SUB, bg=BG, anchor="w")
+        self.msg.pack(fill="x", padx=pad, pady=(S(10), 0))
+        self.bar = tk.Canvas(t, height=S(6), bg=BG, highlightthickness=0)
+        br = tk.Frame(t, bg=BG)
+        br.pack(fill="x", padx=pad, pady=(S(10), pad))
+        self.go = tk.Label(br, text="Update now", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8),
+                           cursor="hand2")
+        self.go.pack(side="right")
+        self.go.bind("<Button-1>", lambda e: self.start())
+        pillify(self.go, BLUE, "#6a9dff", radius=S(8))
+        later = tk.Label(br, text="Later", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8), cursor="hand2")
+        later.pack(side="right", padx=S(8))
+        later.bind("<Button-1>", lambda e: t.destroy())
+        pillify(later, SURF2, HOVER, radius=S(8))
+        skip = tk.Label(br, text="Skip this version", font=F["small"], fg=DIM, bg=BG, cursor="hand2")
+        skip.pack(side="left")
+        skip.bind("<Button-1>", lambda e: (app.set_cfg("skip_version", info["version"]), t.destroy()))
+        if not FROZEN:
+            self.msg.config(text="Running from source: the update opens the download page.")
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{max(10, (t.winfo_screenheight() - h) // 2 - 30)}")
+        t.attributes("-topmost", True)
+        t.lift()
+        t.after(500, lambda: t.winfo_exists() and t.attributes("-topmost", False))
+        self.prog = None
+
+    def start(self):
+        if not FROZEN:
+            webbrowser.open(self.info["page"] or f"https://github.com/{GITHUB_REPO}/releases/latest")
+            self.t.destroy()
+            return
+        self.go.unbind("<Button-1>")
+        self.msg.config(text="Downloading\u2026")
+        self.bar.pack(fill="x", padx=S_(self.app, 22), before=self.msg.master.winfo_children()[-1])
+        self.prog = (0, max(1, self.info.get("size") or 1))
+        self.q = queue.Queue()
+        threading.Thread(target=self._download, daemon=True).start()
+        self._poll()
+
+    def _download(self):
+        try:
+            dest = os.path.join(tempfile.gettempdir(), self.info["name"])
+            http_bytes(self.info["url"], timeout=60, dest=dest,
+                       progress=lambda g, t: setattr(self, "prog", (g, t or self.prog[1])))
+            if self.info.get("sums"):
+                sums = http_bytes(self.info["sums"], timeout=20).decode("utf-8", "replace")
+                want = None
+                for line in sums.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[-1].lstrip("*") == self.info["name"]:
+                        want = parts[0].lower()
+                h = hashlib.sha256()
+                with open(dest, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 20), b""):
+                        h.update(b)
+                if want and h.hexdigest() != want:
+                    os.remove(dest)
+                    self.q.put(("err", "The download was damaged (checksum mismatch). Try again later."))
+                    return
+            self.q.put(("ok", dest))
+        except Exception as e:
+            self.q.put(("err", f"Download failed: {e}"))
+
+    def _poll(self):
+        try:
+            kind, val = self.q.get_nowait()
+        except queue.Empty:
+            g, tot = self.prog
+            w = max(1, self.bar.winfo_width())
+            self.bar.delete("all")
+            self.bar.create_rectangle(0, 0, w, S_(self.app, 6), fill=SURF2, outline="")
+            self.bar.create_rectangle(0, 0, w * min(1, g / tot), S_(self.app, 6), fill=BLUE, outline="")
+            self.msg.config(text=f"Downloading\u2026 {g / 1048576:.1f} / {tot / 1048576:.1f} MB")
+            self.t.after(200, self._poll)
+            return
+        if kind == "err":
+            self.msg.config(text=val, fg=RED)
+            self.go.bind("<Button-1>", lambda e: self.start())
+            return
+        self.msg.config(text="Installing\u2026 Task Master will restart in a moment.")
+        self.t.update()
+        try:
+            global _mutex
+            if IS_WIN and _mutex:
+                kernel32.CloseHandle(_mutex)          # let the installer see that Task Master is closing
+                _mutex = None
+            subprocess.Popen([val, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
+                             creationflags=0x00000008 | 0x00000200, close_fds=True)   # detached
+        except Exception as e:
+            self.msg.config(text=f"Couldn't start the installer: {e}", fg=RED)
+            return
+        self.app.root.after(800, self.app.quit)
+
+
+# ----------------------------------------------------------------------------
+# Main widget
+# ----------------------------------------------------------------------------
+class App:
+    def __init__(self):
+        self.cfg = load_cfg()
+        self.store = Store()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title(APP_NAME)
+        self.root.report_callback_exception = lambda *a: log("".join(traceback.format_exception(*a)))
+        self.sc = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.settings_win = None
+        try:
+            if IS_WIN:
+                self.root.iconbitmap(default=asset("icon.ico"))     # every window gets the logo
+            else:
+                self.root.iconphoto(True, tk.PhotoImage(file=asset("logo_32.png")))
+        except Exception:
+            pass
+        init_fonts(self.root)
+        ensure_sounds()
+        self.urlbook = UrlBook()
+        self.web_open = set()          # expanded website folders
+        self.tracker = Tracker(self)
+        self.notifier = Notifier(self)
+        self.cal_wins = []
+        self.ticks = 0
+        self.cur_day = dt.date.today()
+        self.parent_hwnd = None
+        self.rules = {}
+        try:
+            self.store.generate()
+        except Exception:
+            log(traceback.format_exc())
+        self.build()
+        self.root.deiconify()
+        self.root.update_idletasks()
+        round_corners(self.root)
+        self.root.after(300, self.apply_pin)
+        if self.cfg.get("policy_accepted", 0) < POLICY_VERSION:
+            self.root.after(600, lambda: WelcomeDialog(self))
+        elif IS_WIN and bool(self.cfg.get("startup")) != startup_enabled():
+            set_startup(bool(self.cfg.get("startup")))     # keep registry and setting in step
+        self.gsync = GoogleSync(self)
+        self.updater = Updater(self)
+        self.update_avatar()
+        if self.cfg.get("auto_update", True):
+            self.root.after(90000 if "--startup" in sys.argv else 30000, lambda: self.updater.check(False))
+        set_low_priority()
+        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        try:
+            self.root.protocol("WM_SAVE_YOURSELF", self.quit)
+        except tk.TclError:
+            pass
+        self.root.after(2000, self.loop)
+        self.root.after(20000, self.save_json)
+        # every window Task Master opens gets the screen-recording setting
+        self.root.bind_class("Toplevel", "<Map>",
+                             lambda e: e.widget is e.widget.winfo_toplevel() and
+                             set_capture_hidden(e.widget, self.cfg.get("hide_capture")), add="+")
+        self.root.after(500, self.apply_capture)
+
+    def S(self, v):
+        return int(round(v * self.sc))
+
+    # ---------- build ----------
+    def build(self):
+        r, S, c = self.root, self.S, self.cfg
+        r.overrideredirect(True)
+        r.configure(bg=BG)
+        try:
+            r.attributes("-alpha", c["alpha"])
+        except tk.TclError:
+            pass
+        W, H = S(c["w"]), S(c["h"])
+        x = c["x"] if c["x"] is not None else r.winfo_screenwidth() - W - S(40)
+        y = c["y"] if c["y"] is not None else S(60)
+        r.geometry(f"{W}x{H}+{x}+{y}")
+        self.cv = tk.Canvas(r, bg=BG, highlightthickness=0, bd=0, width=W, height=H)
+        self.cv.pack(fill="both", expand=True)
+        self.bgshape = self.cv.create_rectangle(0, 0, W - 1, H - 1, fill=BG, outline="" if WIN11 else BORDER)
+        pad = S(10)
+        self.inner = tk.Frame(self.cv, bg=BG)
+        self.inner_win = self.cv.create_window(pad, pad, anchor="nw", window=self.inner,
+                                               width=W - 2 * pad, height=H - 2 * pad)
+
+        hd = tk.Frame(self.inner, bg=BG, cursor="fleur")
+        hd.pack(fill="x", padx=S(8), pady=(S(4), S(4)))
+        self.h_logo_img = self.logo_img(26)
+        if self.h_logo_img:
+            self.h_logo = tk.Label(hd, image=self.h_logo_img, bg=BG)
+            self.h_logo.pack(side="left", padx=(0, S(8)), anchor="n", pady=(S(4), 0))
+        left = tk.Frame(hd, bg=BG)
+        left.pack(side="left")
+        self.h_title = tk.Label(left, text="Today", font=F["h1"], fg=TXT, bg=BG)
+        self.h_title.pack(anchor="w")
+        self.h_date = tk.Label(left, text="", font=F["small"], fg=SUB, bg=BG)
+        self.h_date.pack(anchor="w")
+        right = tk.Frame(hd, bg=BG)
+        right.pack(side="right")
+        self.btn_more = self.icon_btn(right, "more", self.menu)
+        self.btn_cal = self.icon_btn(right, "cal", self.open_calendar)
+        self.btn_screen = self.icon_btn(right, "clock", lambda: self.set_view("screen"))
+        self.btn_tasks = self.icon_btn(right, "list", lambda: self.set_view("tasks"))
+        self.h_avatar = tk.Label(right, bg=BG, cursor="hand2", bd=0)
+        self.h_avatar.bind("<Button-1>", lambda e: self.open_settings())
+        self.update_avatar()
+        for w in (hd, left, self.h_title, self.h_date):
+            w.bind("<ButtonPress-1>", self.drag_start)
+            w.bind("<B1-Motion>", self.drag_move)
+            w.bind("<ButtonRelease-1>", self.drag_end)
+
+        self.body = tk.Frame(self.inner, bg=BG)
+        self.body.pack(fill="both", expand=True)
+        self.tasks_view = self.build_tasks_view(self.body)
+        self.screen_view = tk.Frame(self.body, bg=BG)
+        self.s_scroll = ScrollArea(self.screen_view, BG, step=S(20))
+        self.s_scroll.pack(fill="both", expand=True)
+        for w in (self.cv, self.inner, hd):
+            w.bind("<Button-3>", lambda e: self.menu())
+        r.bind("<Enter>", self.on_hover, add="+")
+        r.bind("<Button-1>", lambda e: self.grab_focus(), add="+")
+        self.set_view(c.get("view", "tasks"))
+
+    def icon_btn(self, parent, name, cmd):
+        l = tk.Label(parent, text=G(name), font=F["icon"], fg=SUB, bg=BG, cursor="hand2",
+                     padx=self.S(6), pady=self.S(5))
+        l.pack(side="right", padx=1)
+        l.bind("<Button-1>", lambda e: cmd())
+        pillify(l, BG, SURF, fg_hover=TXT, radius=self.S(8))
+        return l
+
+    def build_tasks_view(self, parent):
+        S = self.S
+        f = tk.Frame(parent, bg=BG)
+        strip = tk.Frame(f, bg=BG)
+        strip.pack(fill="x", padx=S(8), pady=(S(4), S(5)))
+        self.t_prog = tk.Label(strip, text="", font=F["small_b"], fg=TXT, bg=BG)
+        self.t_prog.pack(side="left")
+        self.t_active = tk.Label(strip, text="", font=F["small"], fg=SUB, bg=BG)
+        self.t_active.pack(side="right")
+        self.t_bar = tk.Canvas(f, height=S(4), bg=BG, highlightthickness=0)
+        self.t_bar.pack(fill="x", padx=S(8))
+        self.t_bar.bind("<Configure>", lambda e: (getattr(self.t_bar, "_sz", None) != (e.width, e.height)
+                                                  and (setattr(self.t_bar, "_sz", (e.width, e.height)),
+                                                       self.draw_bar())))
+        self.t_frac = 0.0
+        self.t_scroll = ScrollArea(f, BG, step=S(20))
+        self.t_scroll.pack(fill="both", expand=True, pady=(S(8), S(6)))
+
+        # screen time summary card (click -> full Screen time view)
+        card = self.t_card = tk.Frame(f, bg=SURF, cursor="hand2")
+        card.pack(fill="x", padx=S(6), pady=(0, S(6)))
+        left = tk.Frame(card, bg=SURF)
+        left.pack(side="left", fill="y", padx=(S(12), 0), pady=S(9))
+        l0 = tk.Label(left, text="SCREEN TIME TODAY", font=F["tiny_b"], fg=DIM, bg=SURF, anchor="w")
+        l0.pack(anchor="w")
+        self.tc_total = tk.Label(left, text="0m", font=F["h1"], fg=TXT, bg=SURF, anchor="w")
+        self.tc_total.pack(anchor="w")
+        self.tc_sub = tk.Label(left, text="", font=F["tiny"], fg=SUB, bg=SURF, anchor="w")
+        self.tc_sub.pack(anchor="w")
+        self.tc_chart = tk.Canvas(card, width=S(128), height=S(52), bg=SURF, highlightthickness=0)
+        self.tc_chart.pack(side="right", padx=S(12), pady=S(9))
+        cws = [card, left, l0, self.tc_total, self.tc_sub, self.tc_chart]
+        for w in cws:
+            w.bind("<Button-1>", lambda e: self.set_view("screen"))
+            w.bind("<Enter>", lambda e: [x.config(bg=HOVER) for x in cws])
+            w.bind("<Leave>", lambda e: [x.config(bg=SURF) for x in cws])
+
+        add = tk.Label(f, text="+   Add task", font=F["semi"], bg=SURF, fg=TXT, pady=S(9), cursor="hand2")
+        add.pack(fill="x", padx=S(6), pady=(0, S(4)))
+        add.bind("<Button-1>", lambda e: self.open_add())
+        pillify(add, SURF, HOVER, radius=S(10), stretch=True)
+        return f
+
+    def draw_bar(self):
+        c = self.t_bar
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        c.create_rectangle(0, 0, w, h, fill=SURF2, outline="")
+        if self.t_frac > 0:
+            c.create_rectangle(0, 0, max(h, w * self.t_frac), h, fill=GREEN, outline="")
+
+    # ---------- views ----------
+    def set_view(self, v):
+        self.cfg["view"] = v
+        self.tasks_view.pack_forget()
+        self.screen_view.pack_forget()
+        (self.tasks_view if v == "tasks" else self.screen_view).pack(fill="both", expand=True)
+        self.btn_tasks.base_fg = BLUE if v == "tasks" else SUB
+        self.btn_screen.base_fg = BLUE if v == "screen" else SUB
+        self.btn_tasks.config(fg=self.btn_tasks.base_fg)
+        self.btn_screen.config(fg=self.btn_screen.base_fg)
+        self.h_title.config(text="Today" if v == "tasks" else "Screen time")
+        save_cfg(self.cfg)
+        self.refresh_view()
+
+    def refresh_view(self):
+        if not self.rules:
+            self.rules = {r["id"]: r for r in self.store.rules()}
+        d = dt.date.today()
+        self.h_date.config(text=f"{d:%A}, {d:%B} {d.day}")
+        try:
+            if self.cfg["view"] == "tasks":
+                self.refresh_tasks()
+            else:
+                self.refresh_screen()
+        except Exception:
+            log(traceback.format_exc())
+
+    def refresh_all(self):
+        self.rules = {r["id"]: r for r in self.store.rules()}
+        self.refresh_view()
+        for w in list(self.cal_wins):
+            try:
+                w.refresh()
+            except tk.TclError:
+                self.cal_wins.remove(w)
+
+    def active_today(self):
+        day = dt.date.today().strftime("%Y-%m-%d")
+        return self.store.day_row(day)["active_secs"] + self.tracker.unflushed_active(day)
+
+    def section(self, parent, text, bg=BG, top=10):
+        tk.Label(parent, text=text.upper(), font=F["tiny_b"], fg=DIM, bg=bg, anchor="w").pack(
+            fill="x", padx=self.S(8), pady=(self.S(top), self.S(3)))
+
+    def refresh_tasks(self):
+        S = self.S
+        sa = self.t_scroll
+        sa.clear()
+        now = time.time()
+        t0 = date_ts(dt.date.today())
+        today = self.store.tasks_range(t0, t0 + 86400)
+        over = [t for t in self.store.tasks_range(t0 - 7 * 86400, t0) if not t["done"]]
+        upcoming = self.store.tasks_range(t0 + 86400, t0 + 40 * 86400)
+        if over:
+            self.section(sa.inner, "Overdue", top=2)
+            for t in over:
+                self.task_row(sa.inner, t, now, show_date=True)
+        self.section(sa.inner, "Today", top=2 if not over else 10)
+        if not today:
+            tk.Label(sa.inner, text="Nothing planned yet.\nAdd a task and own your day.", font=F["small"],
+                     fg=DIM, bg=BG, justify="left").pack(anchor="w", padx=S(8), pady=S(6))
+        for t in today:
+            self.task_row(sa.inner, t, now)
+        last = None
+        tom = dt.date.today() + dt.timedelta(days=1)
+        seen = {t["rec_id"] for t in today if t.get("rec_id")}
+        shown = 0
+        for t in upcoming:
+            if t.get("rec_id"):
+                if t["rec_id"] in seen:
+                    continue      # repeating: only show the next one, not 40 copies
+                seen.add(t["rec_id"])
+            shown += 1
+            if shown > 40:
+                break
+            d = dt.date.fromtimestamp(t["start_ts"])
+            if d != last:
+                self.section(sa.inner, "Tomorrow" if d == tom else f"{d:%a}, {d:%b} {d.day}")
+                last = d
+            self.task_row(sa.inner, t, now)
+        sa.commit()
+        n = len(today)
+        done = sum(1 for t in today if t["done"])
+        ontime = sum(1 for t in today if t["done"] and t["done_ts"] and t["done_ts"] <= t["end_ts"])
+        self.t_prog.config(text=f"{done}/{n} done" + (f"   \u2605 {ontime} on time" if ontime else ""))
+        self.t_active.config(text=f"Active {fmt_dur(self.active_today())}")
+        self.t_frac = done / n if n else 0.0
+        self.draw_bar()
+        self.update_card()
+
+    def update_card(self):
+        S = self.S
+        self.tracker.flush()
+        day = dt.date.today().strftime("%Y-%m-%d")
+        row = self.store.day_row(day)
+        active = max(0, row["active_secs"])
+        self.tc_total.config(text=fmt_dur(active))
+        top = self.store.top_apps(day, 1)
+        idle = max(0, row["on_secs"] - active)
+        self.tc_sub.config(text=(f"Top: {top[0][0][:16]} \u00b7 {fmt_dur(top[0][1])}" if top else "Tracking\u2026")
+                           + f"   Idle {fmt_dur(idle)}")
+        hours = self.store.hourly(day)
+        c = self.tc_chart
+        c.delete("all")
+        w, h = S(128), S(52)
+        mx = max(max(hours), 900)
+        bw = w / 24
+        cur = dt.datetime.now().hour
+        base = h - S(10)
+        for i, v in enumerate(hours):
+            bh = (v / mx) * (base - 2)
+            x0 = i * bw + 0.5
+            c.create_rectangle(x0, base - max(bh, 1.5 if v else 0), x0 + bw - 1.5, base,
+                               fill=BLUE if i == cur else "#3a4352", outline="")
+        c.create_line(0, base, w, base, fill=SURF2)
+        for i, lab in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
+            c.create_text(i * bw, h - S(4), text=lab, fill=DIM, font=F["tiny"], anchor="w")
+
+    def task_row(self, parent, t, now, show_date=False, bg=SURF, on_bg=BG):
+        S = self.S
+        done = bool(t["done"])
+        st, en = t["start_ts"], t["end_ts"]
+        ad = bool(t.get("all_day"))
+        if done:
+            color, chip = GREEN, ("On time" if (t["done_ts"] or 0) <= en else "Done")
+        elif ad and now <= en:
+            color, chip = SUB, ""
+        elif now > en:
+            color, chip = RED, "Late"
+        elif st <= now <= en:
+            color, chip = BLUE, f"Now \u00b7 {fmt_left(en - now)} left"
+        else:
+            color, chip = SUB, (f"in {fmt_left(st - now)}" if st - now < 12 * 3600 else "")
+        row = tk.Frame(parent, bg=bg, cursor="hand2")
+        row.pack(fill="x", padx=S(4), pady=S(3))
+        live = (not done) and st <= now <= en and not t.get("all_day")
+        tk.Frame(row, bg=BLUE if live else bg, width=S(3)).pack(side="left", fill="y")
+        sz = S(22)
+        ring_col = color if color != SUB else "#566070"
+
+        def cb_img(b):
+            if done:
+                return aa_shape(sz, sz, sz / 2, GREEN, b, check=True)
+            return aa_shape(sz, sz, sz / 2, None, b, ring=ring_col, ring_w=max(1.8, S(2)))
+        cb = tk.Label(row, image=cb_img(bg), bg=bg, bd=0, cursor="hand2")
+        cb._img = cb_img
+        cb.pack(side="left", padx=(S(9), S(9)), pady=S(10), anchor="n")
+        txt = tk.Frame(row, bg=bg)
+        txt.pack(side="left", fill="x", expand=True, pady=S(7))
+        title = tk.Label(txt, text=t["title"], font=F["strike"] if done else F["body"],
+                         fg=SUB if done else TXT, bg=bg, anchor="w", justify="left",
+                         wraplength=S(self.cfg["w"] - 120))
+        title.pack(fill="x")
+        sub = tk.Frame(txt, bg=bg)
+        sub.pack(fill="x")
+        when = "Anytime today" if ad and dt.date.fromtimestamp(st) == dt.date.today() else \
+            ("Anytime" if ad else f"{fmt_time(st)} \u2013 {fmt_time(en)}")
+        if show_date:
+            d = dt.date.fromtimestamp(st)
+            when = f"{d:%b} {d.day} \u00b7 " + when
+        l1 = tk.Label(sub, text=when, font=F["small"], fg=SUB, bg=bg)
+        l1.pack(side="left")
+        widgets = [row, cb, txt, title, sub, l1]
+        if chip:
+            l2 = tk.Label(sub, text="   " + chip, font=F["small_b"], fg=color, bg=bg)
+            l2.pack(side="left")
+            widgets.append(l2)
+        r = self.rules.get(t.get("rec_id")) if t.get("rec_id") else None
+        if r:
+            l3 = tk.Label(sub, text="   " + G("repeat") + " " + describe_rule(r["kind"], r["mask"], r["mday"], True),
+                          font=F["tiny"] if not ICON_FONT else F["tiny"], fg=DIM, bg=bg)
+            l3.pack(side="left")
+            widgets.append(l3)
+        tid = t["id"]
+        cb.bind("<Button-1>", lambda e: self.toggle_done(tid, cb))
+
+        def hover(on):
+            if not on:
+                try:
+                    x, y = self.root.winfo_pointerxy()
+                    w = self.root.winfo_containing(x, y)
+                except (KeyError, tk.TclError):
+                    w = None
+                while w is not None:
+                    if w is row:
+                        return
+                    w = w.master
+            for w in widgets:
+                try:
+                    w.config(bg=HOVER if on else bg)
+                    if w is cb:
+                        cb.config(image=cb._img(HOVER if on else bg))
+                except tk.TclError:
+                    pass
+        for w in widgets:
+            w.bind("<Enter>", lambda e: hover(True), add="+")
+            w.bind("<Leave>", lambda e: hover(False), add="+")
+            w.bind("<Button-3>", lambda e: self.row_menu(tid))
+            if w is not cb:
+                w.bind("<Double-Button-1>", lambda e: self.edit_task(tid))
+        return row
+
+    def row_menu(self, tid):
+        m = self.make_menu()
+        m.add_command(label="  Edit", command=lambda: self.edit_task(tid))
+        t = self.store.get_task(tid)
+        if t:
+            m.add_command(label="  Mark as not done" if t["done"] else "  Mark as done",
+                          command=lambda: self.toggle_done(tid, None))
+        m.add_separator()
+        if t and t.get("rec_id"):
+            m.add_command(label="  Delete only this one", command=lambda: self.delete_task(tid, "one"))
+            m.add_command(label="  Delete this & all future", command=lambda: self.delete_task(tid, "future"))
+        else:
+            m.add_command(label="  Delete", command=lambda: self.delete_task(tid))
+        self.popup(m)
+
+    def end_rule(self, rid, occ, keep_id=None):
+        """Stop a repeating task from `occ` (YYYY-MM-DD) onward. Past ones stay as history."""
+        r = self.store.get_rule(rid)
+        self.store.delete_future_occ(rid, occ, keep_id)
+        if not r:
+            return
+        prev = (dt.date.fromisoformat(occ) - dt.timedelta(days=1)).isoformat()
+        if prev < r["start_date"]:
+            self.store.delete_rule(rid)
+        else:
+            self.store.update_rule(rid, until_date=prev)
+
+    def delete_task(self, tid, mode="one"):
+        t = self.store.get_task(tid)
+        if not t:
+            return
+        if t.get("rec_id") and mode == "future":
+            self.end_rule(t["rec_id"], t["occ_date"])
+            self.store.delete_task(tid)
+        else:
+            if t.get("rec_id"):
+                self.store.add_skip(t["rec_id"], t["occ_date"])   # so it isn't re-created
+            self.store.delete_task(tid)
+        self.refresh_all()
+
+    def edit_task(self, tid):
+        t = self.store.get_task(tid)
+        if t:
+            TaskDialog(self, task=t)
+
+    def toggle_done(self, tid, widget):
+        t = self.store.get_task(tid)
+        if not t:
+            return
+        new = not t["done"]
+        self.store.set_done(tid, new)
+        if new:
+            if time.time() <= t["end_ts"]:
+                self.play("chime")
+                try:
+                    w = widget or self.inner
+                    confetti(self, w.winfo_rootx() + w.winfo_width() // 2,
+                             w.winfo_rooty() + w.winfo_height() // 2)
+                except tk.TclError:
+                    pass
+            else:
+                self.play("ping")
+        self.refresh_all()
+
+    def refresh_screen(self):
+        S = self.S
+        self.tracker.flush()
+        sa = self.s_scroll
+        sa.clear()
+        inner = sa.inner
+        day = dt.date.today().strftime("%Y-%m-%d")
+        row = self.store.day_row(day)
+        active, on = max(0, row["active_secs"]), max(0, row["on_secs"])
+        tk.Label(inner, text=fmt_dur(active), font=F["big"], fg=TXT, bg=BG).pack(anchor="w", padx=S(8))
+        tk.Label(inner, text="Active screen time today (real input, idle removed)", font=F["small"], fg=SUB,
+                 bg=BG).pack(anchor="w", padx=S(8))
+        cards = tk.Frame(inner, bg=BG)
+        cards.pack(fill="x", padx=S(5), pady=(S(10), 0))
+        for label, val in (("PC on", fmt_dur(on)), ("Idle", fmt_dur(max(0, on - active))),
+                           ("First use", fmt_time(row["first_ts"]) if row["first_ts"] else "\u2013")):
+            fr = tk.Frame(cards, bg=SURF)
+            fr.pack(side="left", fill="x", expand=True, padx=S(3))
+            tk.Label(fr, text=val, font=F["semi"], fg=TXT, bg=SURF).pack(anchor="w", padx=S(10), pady=(S(7), 0))
+            tk.Label(fr, text=label, font=F["tiny"], fg=SUB, bg=SURF).pack(anchor="w", padx=S(10), pady=(0, S(7)))
+
+        # hourly
+        self.section(inner, "By hour", top=14)
+        hours = self.store.hourly(day)
+        cw = S(self.cfg["w"]) - S(20) - S(20)
+        chh = S(62)
+        hc = tk.Canvas(inner, width=cw, height=chh + S(16), bg=BG, highlightthickness=0)
+        hc.pack(padx=S(8), anchor="w")
+        mx = max(max(hours), 600)
+        bw = cw / 24
+        cur = dt.datetime.now().hour
+        for i, v in enumerate(hours):
+            bh = (v / mx) * chh
+            x0 = i * bw + 1
+            hc.create_rectangle(x0, chh - max(bh, 1 if v else 0), x0 + bw - 2, chh,
+                                fill=BLUE if i == cur else "#3a4352", outline="")
+        hc.create_line(0, chh, cw, chh, fill=SURF2)
+        for i, lab in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
+            hc.create_text(i * bw + 1, chh + S(8), text=lab, fill=DIM, font=F["tiny"], anchor="w")
+
+        def bar_rows(items, colors, kind):
+            mxv = max((s for _, s in items), default=1) or 1
+            for k, (name, secs) in enumerate(items):
+                fr = tk.Frame(inner, bg=BG, cursor="hand2")
+                fr.pack(fill="x", padx=S(4), pady=S(1))
+                top = tk.Frame(fr, bg=BG)
+                top.pack(fill="x", padx=S(4), pady=(S(3), 0))
+                nm = name if len(name) <= 28 else name[:27] + "\u2026"
+                l1 = tk.Label(top, text=nm, font=F["body"], fg=TXT, bg=BG)
+                l1.pack(side="left")
+                l3 = tk.Label(top, text=G("right"), font=F["icon_s"], fg=DIM, bg=BG)
+                l3.pack(side="right", padx=(S(4), 0))
+                l2 = tk.Label(top, text=fmt_dur_s(secs) if secs < 3600 else fmt_dur(secs), font=F["small"],
+                              fg=SUB, bg=BG)
+                l2.pack(side="right")
+                bc = tk.Canvas(fr, height=S(5), bg=BG, highlightthickness=0)
+                bc.pack(fill="x", padx=S(4), pady=(S(3), S(3)))
+                col = colors[k % len(colors)]
+
+                def draw(e, bc=bc, frac=secs / mxv, col=col):
+                    if getattr(bc, '_sz', None) == (e.width, e.height):
+                        return
+                    bc._sz = (e.width, e.height)
+                    bc.delete("all")
+                    bc.create_rectangle(0, 0, e.width, e.height, fill=SURF2, outline="")
+                    bc.create_rectangle(0, 0, max(e.height, e.width * frac), e.height, fill=col, outline="")
+                bc.bind("<Configure>", draw)
+                ws = [fr, top, l1, l2, l3]
+                for w in ws:
+                    w.bind("<Button-1>", lambda e, n=name: DetailWin(self, kind, n, day))
+                    w.bind("<Enter>", lambda e, ws=ws: [x.config(bg=SURF) for x in ws])
+                    w.bind("<Leave>", lambda e, ws=ws: [x.config(bg=BG) for x in ws])
+
+        self.section(inner, "Apps  \u00b7  click one for full details", top=14)
+        apps = self.store.top_apps(day)
+        if apps:
+            bar_rows(apps, PALETTE, "app")
+        else:
+            tk.Label(inner, text="Collecting\u2026 use your PC for a minute.", font=F["small"], fg=DIM,
+                     bg=BG).pack(anchor="w", padx=S(8))
+        self.section(inner, "Websites  \u00b7  \u25b8 open folder  \u00b7  \u203a details", top=14)
+        self.urlbook.refresh(min_gap=300)
+        tree = web_tree(web_sessions(self, day))
+        if tree:
+            self.web_rows(inner, tree, day)
+        else:
+            tk.Label(inner, text="No browser time yet.", font=F["small"], fg=DIM, bg=BG).pack(anchor="w",
+                                                                                            padx=S(8))
+        # week
+        self.section(inner, "Last 7 days", top=14)
+        self._screen_inner = inner
+        days = [(dt.date.today() - dt.timedelta(days=6 - i)) for i in range(7)]
+        vals = self.store.week([d.strftime("%Y-%m-%d") for d in days])
+        wc = tk.Canvas(inner, width=cw, height=S(96), bg=BG, highlightthickness=0)
+        wc.pack(padx=S(8), pady=(0, S(10)), anchor="w")
+        mxw = max(max(vals), 3600)
+        slot = cw / 7
+        bh_max = S(58)
+        for i, (d, v) in enumerate(zip(days, vals)):
+            x0 = i * slot + slot * 0.2
+            x1 = i * slot + slot * 0.8
+            h = (v / mxw) * bh_max
+            col = BLUE if i == 6 else "#3a4352"
+            wc.create_rectangle(x0, S(14) + bh_max - max(h, 1 if v else 0), x1, S(14) + bh_max, fill=col,
+                                outline="")
+            if v:
+                wc.create_text((x0 + x1) / 2, S(14) + bh_max - h - S(7),
+                               text=(f"{v / 3600:.1f}h" if v >= 3600 else f"{int(v // 60)}m"),
+                               fill=SUB, font=F["tiny"])
+            wc.create_text((x0 + x1) / 2, S(14) + bh_max + S(12), text=f"{d:%a}"[:2],
+                           fill=TXT if i == 6 else DIM, font=F["tiny_b"] if i == 6 else F["tiny"])
+        sa.commit()
+
+    def web_rows(self, inner, tree, day):
+        """Folder-style list: domain  >  subdomain  >  pages."""
+        S = self.S
+        colors = ["#14b8a6", "#22d3ee", "#a78bfa", "#f472b6", "#facc15", "#fb923c", "#60a5fa"]
+        mx = max(v["secs"] for _, v in tree) or 1
+
+        def line(indent, text, secs, frac, col, key=None, detail=None, folder=False, opened=False, dim=False):
+            fr = tk.Frame(inner, bg=BG, cursor="hand2" if (key or detail) else "")
+            fr.pack(fill="x", padx=(S(4) + indent, S(4)), pady=S(1))
+            top = tk.Frame(fr, bg=BG)
+            top.pack(fill="x", padx=S(4), pady=(S(3), 0))
+            arrow = tk.Label(top, text=("\u25be" if opened else "\u25b8") if folder else "\u2022",
+                             font=F["small"], fg=SUB if folder else DIM, bg=BG, width=2)
+            arrow.pack(side="left")
+            l1 = tk.Label(top, text=text, font=F["body"] if not dim else F["small"], fg=TXT if not dim else SUB,
+                          bg=BG)
+            l1.pack(side="left")
+            ws = [fr, top, arrow, l1]
+            if detail:
+                l3 = tk.Label(top, text=G("right"), font=F["icon_s"], fg=DIM, bg=BG, padx=S(6), cursor="hand2")
+                l3.pack(side="right")
+                l3.bind("<Button-1>", lambda e: detail())
+                l3.bind("<Enter>", lambda e: l3.config(fg=TXT))
+                l3.bind("<Leave>", lambda e: l3.config(fg=DIM))
+            l2 = tk.Label(top, text=fmt_dur_s(secs) if secs < 3600 else fmt_dur(secs), font=F["small"], fg=SUB,
+                          bg=BG)
+            l2.pack(side="right")
+            ws.append(l2)
+            if frac is not None:
+                bc = tk.Canvas(fr, height=S(4), bg=BG, highlightthickness=0)
+                bc.pack(fill="x", padx=(S(26), S(4)), pady=(S(2), S(3)))
+
+                def draw(e, bc=bc):
+                    if getattr(bc, '_sz', None) == (e.width, e.height):
+                        return
+                    bc._sz = (e.width, e.height)
+                    bc.delete("all")
+                    bc.create_rectangle(0, 0, e.width, e.height, fill=SURF2, outline="")
+                    bc.create_rectangle(0, 0, max(e.height, e.width * frac), e.height, fill=col, outline="")
+                bc.bind("<Configure>", draw)
+            act = (lambda: self.toggle_web(key)) if key else detail
+            if act:
+                for w in ws:
+                    w.bind("<Button-1>", lambda e: act())
+                    w.bind("<Enter>", lambda e, ws=ws: [x.config(bg=SURF) for x in ws])
+                    w.bind("<Leave>", lambda e, ws=ws: [x.config(bg=BG) for x in ws])
+
+        for k, (dom, info) in enumerate(tree):
+            hosts = sorted(info["hosts"].items(), key=lambda kv: -kv[1]["secs"])
+            col = colors[k % len(colors)]
+            dk = "d:" + dom
+            line(0, dom, info["secs"], info["secs"] / mx, col, key=dk, folder=True, opened=dk in self.web_open,
+                 detail=lambda dom=dom: DetailWin(self, "domain", dom, day))
+            if dk not in self.web_open:
+                continue
+            # one part only (e.g. just www.youtube.com): show its pages straight away
+            single = len(hosts) == 1
+            for host, hinfo in hosts:
+                hk = "h:" + host
+                if not single:
+                    line(S(18), host, hinfo["secs"], None, col, key=hk, folder=True, opened=hk in self.web_open,
+                         detail=lambda host=host: DetailWin(self, "host", host, day))
+                if single or hk in self.web_open:
+                    pages = sorted(hinfo["pages"].items(), key=lambda kv: -kv[1])
+                    for pg, secs in pages[:12]:
+                        line(S(36 if not single else 18), pg if len(pg) <= 40 else pg[:39] + "\u2026", secs, None,
+                             col, dim=True)
+                    if len(pages) > 12:
+                        line(S(36 if not single else 18), f"+ {len(pages) - 12} more pages", sum(
+                            v for _, v in pages[12:]), None, col, dim=True,
+                             detail=lambda host=host: DetailWin(self, "host", host, day))
+
+    def toggle_web(self, key):
+        if key in self.web_open:
+            self.web_open.discard(key)
+        else:
+            self.web_open.add(key)
+        self.refresh_screen()
+
+    # ---------- windows / menus ----------
+    def open_add(self, date=None):
+        TaskDialog(self, date)
+
+    def open_calendar(self):
+        for w in self.cal_wins:
+            try:
+                w.t.deiconify()
+                w.t.lift()
+                w.t.focus_force()
+                return
+            except tk.TclError:
+                pass
+        self.cal_wins = [CalendarWin(self)]
+
+    def open_settings(self):
+        sw = getattr(self, "settings_win", None)
+        if sw is not None:
+            try:
+                sw.t.deiconify()
+                sw.t.lift()
+                sw.t.focus_force()
+                return
+            except tk.TclError:
+                pass
+        SettingsWin(self)
+
+    def logo_img(self, size):
+        """App logo (PNG with transparency), picked from the bundled sizes."""
+        size = self.S(size)
+        best = None
+        for s_ in (16, 20, 24, 32, 48, 64, 128, 256):
+            if s_ >= size:
+                best = s_
+                break
+        best = best or 256
+        key = ("logo", size)
+        if key in _AA:
+            return _AA[key]
+        try:
+            img = tk.PhotoImage(file=asset(f"logo_{best}.png"))
+            if best > size:
+                f = max(1, round(best / size))
+                if f > 1:
+                    img = img.subsample(f)
+            _AA[key] = img
+            return img
+        except Exception:
+            return None
+
+    def update_avatar(self):
+        g = getattr(self, "gsync", None)
+        if g is not None and g.signed_in:
+            avatar_label(self.h_avatar, self, g.photo, self.S(24), BG,
+                         g.state.get("name") or g.state.get("email", ""))
+            if not self.h_avatar.winfo_ismapped():
+                self.h_avatar.pack(side="right", padx=(0, self.S(6)))
+        else:
+            self.h_avatar.pack_forget()
+
+    def google_changed(self, light=False):
+        """Google sign-in / sync status changed: update the header photo and the Settings panel."""
+        try:
+            if not light:
+                self.update_avatar()
+            sw = getattr(self, "settings_win", None)
+            if sw is not None and sw.t.winfo_exists():
+                if light:
+                    sw.light_update()
+                else:
+                    sw.render_google()
+        except tk.TclError:
+            pass
+
+    def open_folder(self):
+        try:
+            os.startfile(BASE)
+        except Exception:
+            pass
+
+    def make_menu(self):
+        return tk.Menu(self.root, tearoff=0, bg=SURF, fg=TXT, activebackground=BLUE, activeforeground="white",
+                       bd=0, relief="flat", font=F["body"])
+
+    def popup(self, m):
+        x, y = self.root.winfo_pointerxy()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def menu(self):
+        m = self.make_menu()
+        m.add_command(label="  Add task", command=self.open_add)
+        m.add_command(label="  Calendar", command=self.open_calendar)
+        m.add_command(label="  Tasks" if self.cfg["view"] == "screen" else "  Screen time",
+                      command=lambda: self.set_view("tasks" if self.cfg["view"] == "screen" else "screen"))
+        m.add_separator()
+        m.add_command(label="  Settings", command=self.open_settings)
+        m.add_command(label="  Open data folder", command=self.open_folder)
+        m.add_separator()
+        m.add_command(label="  Exit Task Master", command=self.quit)
+        self.popup(m)
+
+    # ---------- settings actions ----------
+    def set_cfg(self, k, v):
+        self.cfg[k] = v
+        save_cfg(self.cfg)
+
+    def set_alpha(self, a):
+        self.cfg["alpha"] = a
+        try:
+            self.root.attributes("-alpha", a)
+        except tk.TclError:
+            pass
+        save_cfg(self.cfg)
+
+    def set_height(self, h):
+        self.cfg["h"] = int(h)
+        S = self.S
+        W, H = S(self.cfg["w"]), S(self.cfg["h"])
+        self.root.geometry(f"{W}x{H}")
+        self.cv.config(width=W, height=H)
+        self.cv.coords(self.bgshape, 0, 0, W - 1, H - 1)
+        pad = S(10)
+        self.cv.itemconfigure(self.inner_win, width=W - 2 * pad, height=H - 2 * pad)
+        save_cfg(self.cfg)
+
+    def set_pin(self, mode):
+        self.set_cfg("pin_mode", mode)
+        self.apply_pin()
+
+    def hwnd(self):
+        if not IS_WIN:
+            return None
+        return user32.GetParent(self.root.winfo_id())
+
+    def apply_pin(self):
+        """desktop = below every app, but pops above the desktop when you show it (Win+D / click
+        the wallpaper). Works on Windows 10 and 11 (no attaching to Explorer windows)."""
+        mode = self.cfg.get("pin_mode", "desktop")
+        h = self.hwnd()
+        self.my_hwnd = h
+        try:
+            self.root.attributes("-topmost", mode == "top")
+        except tk.TclError:
+            pass
+        if not h:
+            return
+        try:
+            if self.parent_hwnd:                     # older versions attached to Progman
+                user32.SetParent(h, None)
+                self.parent_hwnd = None
+            if mode in ("desktop", "bottom"):
+                self.install_fg_hook()
+                fg = user32.GetForegroundWindow()
+                self.on_foreground(fg)
+        except Exception:
+            log(traceback.format_exc())
+
+    def install_fg_hook(self):
+        """Event-driven: Windows tells us when the active window changes. No polling."""
+        if getattr(self, "_hook", None):
+            return
+        try:
+            self._hookproc = WINEVENTPROC(self._fg_event)
+            self._hook = user32.SetWinEventHook(3, 3, None, self._hookproc, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND
+        except Exception:
+            self._hook = None
+            log(traceback.format_exc())
+
+    def _fg_event(self, hook, event, hwnd, id_obj, id_child, thread, ms):
+        try:
+            self.on_foreground(hwnd)
+        except Exception:
+            pass
+
+    def on_foreground(self, fg):
+        """Pure Win32 (safe to call from the hook)."""
+        mode = self.cfg.get("pin_mode", "desktop")
+        h = getattr(self, "my_hwnd", None)
+        if mode == "top" or not h or not fg:
+            return
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return                                    # you're using the widget / its dialogs
+        flags = 0x0013 | 0x0200 | 0x0400              # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER|NOSENDCHANGING
+        topmost = bool(user32.GetWindowLongW(h, -20) & 0x8)       # WS_EX_TOPMOST
+        if mode == "desktop" and class_name(fg) in ("Progman", "WorkerW"):
+            if not topmost:                                       # desktop shown -> come above it (once)
+                user32.SetWindowPos(h, wt.HWND(-1), 0, 0, 0, 0, flags)
+        else:
+            if topmost:
+                user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)  # drop topmost (once)
+            self.sit_on_desktop(h, flags)
+
+    def sit_on_desktop(self, h, flags):
+        """Put the widget right above the desktop/wallpaper but below every app.
+        (HWND_BOTTOM would put it UNDER the wallpaper on Windows 11.)"""
+        desk = user32.FindWindowW("Progman", None)
+        if not desk:
+            user32.SetWindowPos(h, wt.HWND(1), 0, 0, 0, 0, flags)
+            return
+        user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+        user32.GetWindow.restype = wt.HWND
+        # on some systems a WorkerW (wallpaper) sits above Progman: use the highest of them
+        w = desk
+        cur = user32.GetWindow(desk, 3)              # GW_HWNDPREV = window just above
+        while cur and class_name(cur) == "WorkerW":   # only the ones stacked right on it
+            w = cur
+            cur = user32.GetWindow(cur, 3)
+        above = user32.GetWindow(w, 3)
+        if above == h:
+            return                                   # already in place
+        if above:
+            user32.SetWindowPos(h, above, 0, 0, 0, 0, flags)   # sits below `above` = just over desktop
+        else:
+            user32.SetWindowPos(h, wt.HWND(0), 0, 0, 0, 0, flags)
+
+    def push_bottom(self):
+        if IS_WIN and getattr(self, "my_hwnd", None):
+            self.on_foreground(user32.GetForegroundWindow())
+
+    def grab_focus(self):
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def on_hover(self, e):
+        """Mouse over the widget: take keyboard focus so the scroll wheel works,
+        but only when you're on the desktop (never steal focus from an app you're typing in)."""
+        if e.widget is not self.root or not IS_WIN:
+            return
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return self.grab_focus()
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if pid.value == os.getpid() or class_name(fg) in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            self.grab_focus()
+
+    # ---------- drag ----------
+    def drag_start(self, e):
+        self._dx = e.x_root - self.root.winfo_x()
+        self._dy = e.y_root - self.root.winfo_y()
+
+    def drag_move(self, e):
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def drag_end(self, e):
+        self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
+        save_cfg(self.cfg)
+        if self.cfg.get("pin_mode") in ("desktop", "bottom"):
+            self.root.after(50, self.push_bottom)
+
+    # ---------- sound ----------
+    def play(self, name):
+        if not (winsound and self.cfg.get("sound", True)):
+            return
+        p = os.path.join(SND_DIR, name + ".wav")
+        if os.path.exists(p):
+            try:
+                winsound.PlaySound(p, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            except Exception:
+                pass
+
+    # ---------- reminders ----------
+    def check_tasks(self):
+        now = time.time()
+        pre = int(self.cfg.get("pre_notify_min", 5)) * 60
+        changed = False
+        for t in self.store.tasks_to_notify(now + pre + 60):
+            st, en, title = t["start_ts"], t["end_ts"], t["title"]
+            if not t["n_pre"]:
+                if pre and st - pre <= now < st:
+                    mins = max(1, int(round((st - now) / 60)))
+                    self.notifier.notify(f"Starting in {mins} min", title,
+                                         f"{fmt_time(st)} \u2013 {fmt_time(en)}", AMBER, "ring")
+                    self.store.mark(t["id"], n_pre=1)
+                elif now >= st or not pre:
+                    self.store.mark(t["id"], n_pre=1)
+            if not t["n_start"] and now >= st:
+                if now - st < 600 and now < en:
+                    self.notifier.notify("Time to start", title, f"Now until {fmt_time(en)}", NV, "play")
+                self.store.mark(t["id"], n_start=1, n_pre=1)
+                changed = True
+            if not t["n_end"] and now >= en:
+                if now - en < 600:
+                    self.notifier.notify("Time's up", title, "Done? Tick it for your streak.", BLUE, "clock")
+                self.store.mark(t["id"], n_end=1)
+                changed = True
+        if changed:
+            self.refresh_all()
+
+    # ---------- main loop (every 2 s, ~microseconds of work) ----------
+    def loop(self):
+        try:
+            self.tracker.tick()
+            self.ticks += 1
+            if self.ticks % 8 == 0:
+                self.check_tasks()
+            if self.ticks % 15 == 0:
+                self.tracker.flush()
+            if self.ticks % 60 == 0:
+                self.save_json()
+            if self.ticks % 30 == 0 and not self.tracker.fullscreen:
+                self.refresh_view()
+            if self.ticks % 5 == 0 and self.cfg.get("pin_mode") in ("desktop", "bottom"):
+                self.push_bottom()          # safety net (does nothing unless the position is wrong)
+            self.notifier.pump()
+            self.gsync.tick()
+            self.updater.tick()
+            if self.ticks % 1800 == 0:
+                self.store.generate()
+            if dt.date.today() != self.cur_day:
+                self.tracker.flush()
+                self.save_json(self.cur_day.isoformat())     # finish yesterday's file
+                self.cur_day = dt.date.today()
+                self.store.generate()
+                self.refresh_all()
+        except Exception:
+            log(traceback.format_exc())
+        self.root.after(2000, self.loop)
+
+    def apply_capture(self):
+        hide = self.cfg.get("hide_capture", False)
+        for w in [self.root] + [x for x in self.root.winfo_children() if isinstance(x, tk.Toplevel)]:
+            set_capture_hidden(w, hide)
+
+    def save_json(self, day=None):
+        try:
+            export_day_json(self, day or dt.date.today().isoformat())
+        except Exception:
+            log(traceback.format_exc())
+
+    def quit(self):
+        try:
+            self.tracker.close_all()
+            self.tracker.flush()
+            self.save_json()
+        except Exception:
+            log(traceback.format_exc())
+        try:
+            if IS_WIN and getattr(self, "_hook", None):
+                user32.UnhookWinEvent(self._hook)
+        except Exception:
+            pass
+        try:
+            self.tracker.flush()
+            save_cfg(self.cfg)
+        finally:
+            self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+_mutex = None
+
+
+def take_over_old_instance():
+    """Close an already-running FocusDesk (saves its data first), so the new copy takes over."""
+    try:
+        my = os.getpid()
+        found = []
+        ENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def cb(hwnd, lp):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if 0 < n <= 40:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value == APP_NAME or buf.value in OLD_TITLES:
+                    pid = wt.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value != my and exe_of(pid.value) in ("pythonw.exe", "python.exe", "pyw.exe",
+                                                                 "taskmaster.exe"):
+                        found.append((hwnd, pid.value))
+            return True
+        proc = ENUMPROC(cb)
+        user32.EnumWindows(proc, 0)
+        progman = user32.FindWindowW("Progman", None)       # v1.0 attached itself to the desktop
+        if progman:
+            user32.EnumChildWindows.argtypes = [wt.HWND, ENUMPROC, wt.LPARAM]
+            user32.EnumChildWindows(progman, proc, 0)
+        if not found:
+            return
+        user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        for hwnd, pid in found:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)          # WM_CLOSE -> saves + exits
+        for hwnd, pid in {(None, p) for _, p in found}:
+            h = kernel32.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | TERMINATE
+            if h:
+                if kernel32.WaitForSingleObject(h, 4000) != 0:
+                    kernel32.TerminateProcess(h, 0)
+                    kernel32.WaitForSingleObject(h, 2000)
+                kernel32.CloseHandle(h)
+        log(f"took over old instance(s): {[p for _, p in found]}")
+    except Exception:
+        log(traceback.format_exc())
+
+
+def main():
+    if IS_WIN:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+        if "--startup" not in sys.argv:
+            take_over_old_instance()        # opening Task Master again = restart it
+        global _mutex
+        _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if ctypes.get_last_error() == 183:   # already running
+            return
+    migrate_old_install()
+    try:
+        App().run()
+    except Exception:
+        log(traceback.format_exc())
+        raise
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+build/version_info.txt
+build/TaskMaster/
+dist/
+dist-installer/
+*.spec
+# personal data / secrets never go to GitHub
+*.db
+*.db-wal
+*.db-shm
+config.json
+data/
+google_token.bin
+google_client.json
+client_secret*.json
