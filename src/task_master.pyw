@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -4037,7 +4037,7 @@ class GoogleSync:
             return
         now = time.time()
         changed = self.app.store.changed_at > self.last_start if hasattr(self, "last_start") else True
-        due = now >= self.next_try and (changed and now - self.app.store.changed_at > 3 or now - self.last_ok >= 300)
+        due = now >= self.next_try and (changed and now - self.app.store.changed_at > 1 or now - self.last_ok >= 180)
         if due:
             self.sync()
 
@@ -4850,6 +4850,7 @@ class App:
         self.btn_cal = self.icon_btn(right, "cal", self.open_calendar)
         self.btn_screen = self.icon_btn(right, "clock", lambda: self.set_view("screen"))
         self.btn_tasks = self.icon_btn(right, "list", lambda: self.set_view("tasks"))
+        self.btn_tasks.bind("<Double-Button-1>", lambda e: self.sync_now())
         self.h_avatar = tk.Label(right, bg=BG, cursor="hand2", bd=0)
         self.h_avatar.bind("<Button-1>", lambda e: self.open_settings())
         self.h_signin = tk.Label(right, text="Sign in", font=F["tiny_b"], bg=BG, fg=TXT, padx=self.S(9),
@@ -4984,34 +4985,34 @@ class App:
         now = time.time()
         t0 = date_ts(dt.date.today())
         today = self.store.tasks_range(t0, t0 + 86400)
-        over = [t for t in self.store.tasks_range(t0 - 7 * 86400, t0) if not t["done"]]
-        upcoming = self.store.tasks_range(t0 + 86400, t0 + 40 * 86400)
-        if over:
-            self.section(sa.inner, "Overdue", top=2)
-            for t in over:
-                self.task_row(sa.inner, t, now, show_date=True)
-        self.section(sa.inner, "Today", top=2 if not over else 10)
+        # Bucket list: tasks from earlier days that were never done (last 30 days)
+        missed = [t for t in self.store.tasks_range(t0 - 30 * 86400, t0) if not t["done"]]
+        if missed:
+            open_ = self.cfg.get("bucket_open", True)
+            hd = tk.Frame(sa.inner, bg=BG, cursor="hand2")
+            hd.pack(fill="x", padx=S(4), pady=(S(2), S(4)))
+            img = aa_shape(S(300), S(34), S(9), "#2a1517", BG)
+            box = tk.Label(hd, image=img, bg=BG, bd=0)
+            box.pack(fill="x")
+            box.bind("<Configure>", lambda e, b=box: b.config(image=aa_shape(max(10, e.width), S(34), S(9),
+                                                                               "#2a1517", BG)))
+            arrow = tk.Label(box, text="\u25be" if open_ else "\u25b8", font=F["small"], fg="#ff8a8a", bg="#2a1517")
+            arrow.place(x=S(12), rely=0.5, anchor="w")
+            lab = tk.Label(box, text="Bucket list", font=F["semi"], fg="#ff8a8a", bg="#2a1517")
+            lab.place(x=S(30), rely=0.5, anchor="w")
+            cnt = tk.Label(box, text=f"{len(missed)} missed", font=F["small_b"], fg="#ffb4b4", bg="#2a1517")
+            cnt.place(relx=1.0, x=-S(12), rely=0.5, anchor="e")
+            for w in (hd, box, arrow, lab, cnt):
+                w.bind("<Button-1>", lambda e: (self.set_cfg("bucket_open", not self.cfg.get("bucket_open", True)),
+                                                self.refresh_tasks()))
+            if open_:
+                for t in reversed(missed):
+                    self.task_row(sa.inner, t, now, show_date=True, bg="#1f1416", bucket=True)
+        self.section(sa.inner, "Today", top=2 if not missed else 10)
         if not today:
             tk.Label(sa.inner, text="Nothing planned yet.\nAdd a task and own your day.", font=F["small"],
                      fg=DIM, bg=BG, justify="left").pack(anchor="w", padx=S(8), pady=S(6))
         for t in today:
-            self.task_row(sa.inner, t, now)
-        last = None
-        tom = dt.date.today() + dt.timedelta(days=1)
-        seen = {t["rec_id"] for t in today if t.get("rec_id")}
-        shown = 0
-        for t in upcoming:
-            if t.get("rec_id"):
-                if t["rec_id"] in seen:
-                    continue      # repeating: only show the next one, not 40 copies
-                seen.add(t["rec_id"])
-            shown += 1
-            if shown > 40:
-                break
-            d = dt.date.fromtimestamp(t["start_ts"])
-            if d != last:
-                self.section(sa.inner, "Tomorrow" if d == tom else f"{d:%a}, {d:%b} {d.day}")
-                last = d
             self.task_row(sa.inner, t, now)
         sa.commit()
         n = len(today)
@@ -5051,7 +5052,7 @@ class App:
         for i, lab in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
             c.create_text(i * bw, h - S(4), text=lab, fill=DIM, font=F["tiny"], anchor="w")
 
-    def task_row(self, parent, t, now, show_date=False, bg=SURF, on_bg=BG):
+    def task_row(self, parent, t, now, show_date=False, bg=SURF, on_bg=BG, bucket=False):
         S = self.S
         done = bool(t["done"])
         st, en = t["start_ts"], t["end_ts"]
@@ -5069,7 +5070,17 @@ class App:
         row = tk.Frame(parent, bg=bg, cursor="hand2")
         row.pack(fill="x", padx=S(4), pady=S(3))
         live = (not done) and st <= now <= en and not t.get("all_day")
-        tk.Frame(row, bg=BLUE if live else bg, width=S(3)).pack(side="left", fill="y")
+        tk.Frame(row, bg=RED if bucket else (BLUE if live else bg), width=S(3)).pack(side="left", fill="y")
+        if bucket:                       # missed task: quick actions on the right
+            acts = tk.Frame(row, bg=bg)
+            acts.pack(side="right", padx=(0, S(6)))
+            for g_, tip, fn in (("cal", "Pick a new time", lambda: self.reschedule(t["id"])),
+                                ("delete", "Delete", lambda: self.delete_task(t["id"], "one"))):
+                b = tk.Label(acts, text=G(g_), font=F["icon_s"], fg=SUB, bg=bg, padx=S(7), pady=S(5),
+                             cursor="hand2")
+                b.pack(side="left")
+                b.bind("<Button-1>", lambda e, fn=fn: fn())
+                pillify(b, bg, HOVER, fg_hover=RED if g_ == "delete" else TXT, radius=S(7))
         sz = S(22)
         ring_col = color if color != SUB else "#566070"
 
@@ -5083,8 +5094,8 @@ class App:
         txt = tk.Frame(row, bg=bg)
         txt.pack(side="left", fill="x", expand=True, pady=S(7))
         title = tk.Label(txt, text=t["title"], font=F["strike"] if done else F["body"],
-                         fg=SUB if done else TXT, bg=bg, anchor="w", justify="left",
-                         wraplength=S(self.cfg["w"] - 120))
+                         fg=SUB if done else ("#ff8a8a" if bucket else TXT), bg=bg, anchor="w", justify="left",
+                         wraplength=S(self.cfg["w"] - (190 if bucket else 120)))
         title.pack(fill="x")
         sub = tk.Frame(txt, bg=bg)
         sub.pack(fill="x")
@@ -5149,6 +5160,21 @@ class App:
             items.append(("delete", "Delete", lambda: self.delete_task(tid), RED))
         x, y = self.root.winfo_pointerxy()
         PopupMenu(self, items, x, y)
+
+    def reschedule(self, tid):
+        """Open the task with today's date picked, so you only choose a new time (or another day)."""
+        t = self.store.get_task(tid)
+        if not t:
+            return
+        d = TaskDialog(self, task=t)
+        try:
+            d.grid.select(dt.date.today())
+            d.toggle_grid(False)
+            d.set_date(dt.date.today())
+            if d.rule:
+                d.set_scope("one")
+        except Exception:
+            pass
 
     def edit_task(self, tid):
         t = self.store.get_task(tid)
@@ -5456,9 +5482,22 @@ class App:
             if g is not None and not self.h_signin.winfo_ismapped():
                 self.h_signin.pack(side="right", padx=(0, self.S(6)))
 
+    def sync_now(self):
+        """Double-click on the Tasks icon: check Google Calendar right away."""
+        g = self.gsync
+        if not g.signed_in:
+            self.open_settings()
+            return
+        g.next_try = 0
+        g.sync()
+        self.h_date.config(text="Syncing with Google\u2026", fg=AMBER)
+
     def google_changed(self, light=False):
         """Google sign-in / sync status changed: update the header photo and the Settings panel."""
         try:
+            if not self.gsync.busy and self.h_date.cget("fg") == AMBER:
+                d = dt.date.today()
+                self.h_date.config(text=f"{d:%a}, {d:%b} {d.day}", fg=SUB)
             if not light:
                 self.update_avatar()
             sw = getattr(self, "settings_win", None)

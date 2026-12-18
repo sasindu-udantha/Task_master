@@ -1,3 +1,10 @@
+## Task Master 2.0.3
+
+- The widget now shows **only today's tasks**
+- New red **Bucket list** folder on top: tasks you missed on earlier days. Pick a new time (calendar icon) or delete them (✕). It only appears when something was missed; click it to fold/unfold
+- **Double-click the Tasks icon** to check Google Calendar for changes right away
+- Changes you make in Task Master reach Google Calendar within about a second
+
 ## Task Master 2.0.2
 
 - **Your main Google Calendar now syncs too**: events you add, move or delete there show up in Task Master (from a week ago to 60 days ahead). Click **Sign in again** in Settings once to allow it.
