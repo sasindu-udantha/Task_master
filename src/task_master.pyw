@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -498,6 +498,10 @@ class Store:
             if col not in cols:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
         self.db.execute("CREATE TABLE IF NOT EXISTS gdeleted(gid TEXT PRIMARY KEY)")
+        if "gcal" not in {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN gcal TEXT")      # NULL = Task Master calendar
+        if "gcal" not in {r[1] for r in self.db.execute("PRAGMA table_info(gdeleted)")}:
+            self.db.execute("ALTER TABLE gdeleted ADD COLUMN gcal TEXT")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_tasks_gid ON tasks(gid)")
         self.changed_at = time.time()
         scols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
@@ -516,8 +520,8 @@ class Store:
         self.changed_at = time.time()
 
     def _tombstone(self, where, args):
-        self.db.execute(f"INSERT OR IGNORE INTO gdeleted SELECT gid FROM tasks WHERE gid IS NOT NULL AND {where}",
-                        args)
+        self.db.execute(f"INSERT OR IGNORE INTO gdeleted(gid, gcal) SELECT gid, gcal FROM tasks "
+                        f"WHERE gid IS NOT NULL AND {where}", args)
 
     def add_task(self, title, s, e, all_day=0):
         self.db.execute("INSERT INTO tasks(title,start_ts,end_ts,created,all_day,dirty,lupdated) "
@@ -3475,7 +3479,8 @@ class SettingsWin:
             if g.fix_url:
                 self.button(btns, "Fix this in Google Cloud", lambda: webbrowser.open(g.fix_url))
             if g.need_relogin:
-                self.button(btns, "Sign in again", lambda: (g.logout(), g.login(), self.render_google()))
+                self.button(btns, "Sign in again", lambda: (g.login(), self.render_google()), BLUE, "#6a9dff",
+                            "white")
             self.button(btns, "Open Google Calendar", lambda: webbrowser.open("https://calendar.google.com"))
             self.button(btns, "Sign out", g.logout, fg=RED, side="right")
         else:
@@ -3800,8 +3805,9 @@ def _client():
 
 _OC = "L0MQByQEHQA6G0lGX1NJQllAZFNHW31ZQUJSXxgSFRUNFg0GYgZDGTwKSxsGGkULExEAFx9JJwIQDnwIXRUVAl5KAhwEEwMVIRIWGS4OHQAAHFlKBhwGVkNQdgIfAigPBysWF04WAAdJTk9SEy4wOB05XkcKNGMeLzUIA18gZzQsHnwSRy00IXwUNDYuAAFSKQ=="
 
-CAL_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"
-GOOGLE_SCOPES = "openid email profile " + CAL_SCOPE
+CAL_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"      # the "Task Master" calendar
+EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"       # events in your main calendar
+GOOGLE_SCOPES = "openid email profile " + CAL_SCOPE + " " + EVENTS_SCOPE
 
 
 class GoogleError(Exception):
@@ -3995,6 +4001,8 @@ class GoogleSync:
                         log(f"photo download failed: {e}")
             else:
                 log("userinfo has no picture")
+            if EVENTS_SCOPE not in (tok.get("scope") or ""):
+                log("main calendar permission not given")
             self.q.put(("login_ok", tok, info, pic))
         except Exception as e:
             log(traceback.format_exc())
@@ -4040,7 +4048,7 @@ class GoogleSync:
         self.busy = True
         self.last_start = time.time()
         push = [dict(r) for r in st.db.execute("SELECT * FROM tasks WHERE dirty=1")]
-        dels = [r[0] for r in st.db.execute("SELECT gid FROM gdeleted")]
+        dels = [(r[0], r[1]) for r in st.db.execute("SELECT gid, gcal FROM gdeleted")]
         job = {"state": dict(self.state), "push": push, "dels": dels, "want_photo": self.photo is None}
         self.status = "Syncing\u2026"
         self.app.google_changed(light=True)
@@ -4119,13 +4127,27 @@ class GoogleSync:
                 state.pop("sync_token", None)
                 res["full"] = True
             base = f"{GCAL}/calendars/{quote(cal, safe='')}/events"
-            for gid in job["dels"]:
-                code, _ = http_json(f"{base}/{quote(gid, safe='')}", "DELETE", headers=H)
+            main_ok = EVENTS_SCOPE in (state.get("scope") or "")
+            pbase = f"{GCAL}/calendars/primary/events"
+            for gid, gcal in job["dels"]:
+                b_ = pbase if gcal == "primary" else base
+                if gcal == "primary" and not main_ok:
+                    res["deleted"].append(gid)
+                    continue
+                code, _ = http_json(f"{b_}/{quote(gid, safe='')}", "DELETE", headers=H)
                 if code in (200, 204, 404, 410):
                     res["deleted"].append(gid)
             for t in job["push"]:
                 body = self.event_body(t)
                 ev, code = None, 0
+                if t.get("gcal") == "primary":           # an event from your main calendar: edit it there
+                    if not main_ok or not t.get("gid"):
+                        continue
+                    body.pop("extendedProperties", None) if not t["done"] else None
+                    code, ev = http_json(f"{pbase}/{quote(t['gid'], safe='')}", "PATCH", body, headers=H)
+                    if code in (200, 201) and ev:
+                        res["pushed"].append((t["id"], ev["id"], ev.get("updated"), t.get("lupdated") or 0))
+                    continue
                 if t.get("gid") and not res["full"]:
                     code, ev = http_json(f"{base}/{quote(t['gid'], safe='')}", "PATCH", body, headers=H)
                 if not ev or code not in (200, 201):
@@ -4163,6 +4185,27 @@ class GoogleSync:
                 if not page:
                     state["sync_token"] = data.get("nextSyncToken")
                     break
+            # your main ("primary") calendar: events from a week ago to 60 days ahead
+            if main_ok:
+                lo = dt.datetime.now().astimezone() - dt.timedelta(days=7)
+                hi = dt.datetime.now().astimezone() + dt.timedelta(days=60)
+                q = {"singleEvents": "true", "maxResults": "2500", "orderBy": "startTime",
+                     "timeMin": lo.isoformat(), "timeMax": hi.isoformat()}
+                items, page = [], None
+                while True:
+                    if page:
+                        q["pageToken"] = page
+                    code, data = http_json(pbase + "?" + urlencode(q), headers=H)
+                    if code != 200 or data is None:
+                        log(f"main calendar read: {code}")
+                        items = None
+                        break
+                    items += data.get("items", [])
+                    page = data.get("nextPageToken")
+                    if not page:
+                        break
+                if items is not None:
+                    res["primary"] = (items, lo.timestamp(), hi.timestamp())
         except PermissionError as e:
             res["error"] = str(e)
             res["auth"] = True
@@ -4201,6 +4244,7 @@ class GoogleSync:
             self.login_busy = False
             old_cal = self.state.get("cal_id") if self.state.get("email") == info.get("email") else None
             self.state = {"refresh_token": tok["refresh_token"], "access_token": tok["access_token"],
+                          "scope": tok.get("scope", ""),
                           "expires": time.time() + int(tok.get("expires_in", 3600)),
                           "email": info.get("email", ""), "name": info.get("name", ""), "cal_id": old_cal}
             self.photo = pic
@@ -4267,6 +4311,11 @@ class GoogleSync:
                 self.last_ok = time.time()
                 self.next_try = time.time() + 5
                 self.status = "Synced " + fmt_time(time.time())
+                if EVENTS_SCOPE not in (self.state.get("scope") or ""):
+                    self.status += (" \u2014 only the \u201cTask Master\u201d calendar. Click \u201cSign in again\u201d "
+                                    "and allow \u201cView and edit events\u201d to also get events from your main "
+                                    "calendar.")
+                    self.need_relogin = True
             if changed:
                 app.refresh_all()
             app.google_changed(light=True)
@@ -4285,7 +4334,25 @@ class GoogleSync:
             still_dirty = 1 if (row[0] or 0) > lup else 0
             db.execute("UPDATE tasks SET gid=?, gupdated=?, dirty=? WHERE id=?", (gid, upd, still_dirty, tid))
         pushed_ids = {g: u for _, g, u, _ in res["pushed"]}
-        for ev in res["items"]:
+        feeds = [(res["items"], None)]
+        if res.get("primary"):
+            items, lo, hi = res["primary"]
+            items = [e for e in items if e.get("eventType", "default") == "default"]
+            feeds.append((items, "primary"))
+            seen = {e["id"] for e in items}
+            for r in db.execute("SELECT id, gid FROM tasks WHERE gcal='primary' AND dirty=0 AND start_ts>=? "
+                                "AND start_ts<?", (lo, hi)).fetchall():
+                if r["gid"] not in seen:                 # deleted in Google Calendar
+                    db.execute("DELETE FROM tasks WHERE id=?", (r["id"],))
+                    changed = True
+        for items, gcal in feeds:
+            changed = self._apply_items(db, items, gcal, pushed_ids) or changed
+        db.commit()
+        return changed
+
+    def _apply_items(self, db, items, gcal, pushed_ids):
+        changed = False
+        for ev in items:
             gid = ev["id"]
             if pushed_ids.get(gid) and pushed_ids[gid] == ev.get("updated"):
                 continue                                 # our own change coming back
@@ -4310,10 +4377,10 @@ class GoogleSync:
             title = ev.get("summary") or "(No title)"
             done = (ev.get("extendedProperties", {}).get("private", {}).get("tm_done") == "1")
             if row is None:
-                db.execute("INSERT INTO tasks(title,start_ts,end_ts,created,all_day,done,done_ts,gid,gupdated,dirty)"
-                           " VALUES(?,?,?,?,?,?,?,?,?,0)", (title, s0, e0, time.time(), 1 if ad else 0,
-                                                            1 if done else 0, time.time() if done else None,
-                                                            gid, ev.get("updated")))
+                db.execute("INSERT INTO tasks(title,start_ts,end_ts,created,all_day,done,done_ts,gid,gupdated,dirty,"
+                           "gcal) VALUES(?,?,?,?,?,?,?,?,?,0,?)", (title, s0, e0, time.time(), 1 if ad else 0,
+                                                                  1 if done else 0, time.time() if done else None,
+                                                                  gid, ev.get("updated"), gcal))
             else:
                 moved = abs((row["start_ts"] or 0) - s0) > 1 or abs((row["end_ts"] or 0) - e0) > 1
                 db.execute("UPDATE tasks SET title=?, start_ts=?, end_ts=?, all_day=?, done=?, done_ts=?, "
@@ -4322,7 +4389,6 @@ class GoogleSync:
                                            (row["done_ts"] or time.time()) if done else None, ev.get("updated"),
                                            row["id"]))
             changed = True
-        db.commit()
         return changed
 
 
@@ -4524,11 +4590,13 @@ class TrayIcon:
     def __init__(self, app):
         self.app = app
         self.ok = False
+        self.events = []
         if not IS_WIN:
             return
         try:
             self._setup()
             self.ok = True
+            app.root.after(500, self.poll)
         except Exception:
             log("tray: " + traceback.format_exc())
 
@@ -4622,42 +4690,57 @@ class TrayIcon:
             self.ok = False
 
     def _wndproc(self, hwnd, msg, wp, lp):
+        # Windows calls this in the middle of Tk's own message handling, so it must NOT touch Tk:
+        # it only notes the click; Tk picks it up a moment later (see poll).
         try:
             if msg == self.WM_TRAY:
                 ev = lp & 0xFFFF
                 if ev == 0x0202:                             # left click: show / hide
-                    self.app.root.after(0, self.app.toggle_visible)
+                    self.events.append("left")
                 elif ev in (0x0205, 0x007B):                 # right click: menu
-                    self._menu()
+                    self.events.append("right")
+                    user32.SetForegroundWindow(hwnd)         # allowed now: lets our menu take focus
                 return 0
             if msg == self.msg_taskbar:                      # Explorer restarted: put the icon back
                 self._add()
                 return 0
         except Exception:
-            log("tray proc: " + traceback.format_exc())
+            pass
         return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
-    def _menu(self):
-        u = user32
+    def poll(self):
+        """A tiny check 6x a second: just reads a list, no CPU worth measuring."""
         app = self.app
-        m = u.CreatePopupMenu()
-        items = [(1, "Hide widget" if app.visible else "Show widget"), (2, "Calendar"), (3, "Settings"), None,
-                 (4, "Check for updates"), (5, "Restart Task Master"), None, (6, "Exit Task Master")]
-        for it in items:
-            if it is None:
-                u.AppendMenuW(m, 0x800, 0, None)              # MF_SEPARATOR
-            else:
-                u.AppendMenuW(m, 0, it[0], it[1])
-        pt = wt.POINT()
-        u.GetCursorPos(ctypes.byref(pt))
-        u.SetForegroundWindow(self.hwnd)                     # so the menu closes when you click elsewhere
-        cmd = u.TrackPopupMenu(m, 0x0100 | 0x0020 | 0x0008, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD|BOTTOM|RIGHT
-        u.PostMessageW(self.hwnd, 0, 0, 0)
-        u.DestroyMenu(m)
-        acts = {1: app.toggle_visible, 2: app.open_calendar, 3: app.open_settings,
-                4: lambda: app.updater.check(True), 5: app.restart, 6: app.quit}
-        if cmd in acts:
-            app.root.after(0, acts[cmd])
+        while self.events:
+            ev = self.events.pop(0)
+            try:
+                if ev == "left":
+                    app.toggle_visible()
+                else:
+                    self.menu()
+            except Exception:
+                log("tray: " + traceback.format_exc())
+        if self.ok:
+            app.root.after(150, self.poll)
+
+    def menu(self):
+        app = self.app
+        items = [("hide", "Hide widget" if app.visible else "Show widget", app.toggle_visible),
+                 ("cal", "Calendar", app.open_calendar),
+                 ("settings", "Settings", app.open_settings),
+                 None,
+                 ("update", "Check for updates", lambda: app.updater.check(True)),
+                 ("refresh", "Restart Task Master", app.restart),
+                 None,
+                 ("power", "Exit Task Master", app.quit, RED)]
+        x, y = app.root.winfo_pointerxy()
+        m = PopupMenu(app, items, x - app.S(224), y)
+        try:
+            h = user32.GetParent(m.t.winfo_id()) or m.t.winfo_id()
+            user32.SetForegroundWindow(wt.HWND(h))
+            m.t.focus_force()
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------------

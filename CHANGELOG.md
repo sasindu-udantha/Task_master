@@ -1,3 +1,9 @@
+## Task Master 2.0.2
+
+- **Your main Google Calendar now syncs too**: events you add, move or delete there show up in Task Master (from a week ago to 60 days ahead). Click **Sign in again** in Settings once to allow it.
+- **Tray icon fixed**: left-click hides/shows the widget, right-click opens the menu. Choosing a menu item no longer closes Task Master.
+- The tray menu now uses the same dark rounded style as the rest of the app.
+
 ## Task Master 2.0.1
 
 - **Tray icon** in the notification area: click to hide/show the widget; right-click for Calendar, Settings, Check for updates, Restart and Exit
