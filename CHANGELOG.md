@@ -1,3 +1,11 @@
+## 2.2.1
+
+- PIN keypad no longer runs off the bottom edge – it now fits even on a short widget.
+- "Show Exit in the menu" is now OFF by default (close Task Master from the tray icon; turn it back on
+  in Settings → Updates & system if you want Exit in the ⋯ menu).
+- PIN auto-lock (about a minute with no activity, WhatsApp-style) now also counts mouse movement over
+  the widget as activity, so it won't lock while you're using it.
+
 ## 2.2.0
 
 - **PIN lock** (Settings → Privacy): lock Task Master behind a 4-digit PIN, entered on a keypad. Your tasks

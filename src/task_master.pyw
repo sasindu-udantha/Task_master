@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -524,7 +524,7 @@ DEFAULT_CFG = {
     "cal_view": "week",          # day week month schedule
     "pin": "",                   # PIN lock (stored as a salted hash, never the digits)
     "lock_idle": True,           # re-lock after ~1 minute with no activity
-    "menu_exit": True,           # show "Exit Task Master" in the ⋯ menu
+    "menu_exit": False,          # show "Exit Task Master" in the ⋯ menu
     "hard_close": False,         # Focus lock: very hard to close + a guardian restarts it
 }
 
@@ -5500,6 +5500,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
+        self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
         self.root.bind_all("<Key>", self.lock_key, add="+")
         if self.cfg.get("hard_close") and IS_WIN:
             for f in (GUARD_OFF, GUARD_PANIC):
@@ -6660,8 +6661,11 @@ class App:
             log(traceback.format_exc())
 
     def _touch(self, e=None):
+        # keep it cheap: only remember the time at most once a second (Motion fires a lot)
         if not self.locked:
-            self.last_active = time.time()
+            now = time.time()
+            if now - self.last_active > 1:
+                self.last_active = now
 
     # ---------- PIN lock ----------
     def lock(self, startup=False):
@@ -6691,33 +6695,34 @@ class App:
         f.place(x=0, y=0, relwidth=1, relheight=1)
         f.lift()
         box = tk.Frame(f, bg=BG)
-        box.place(relx=0.5, rely=0.5, anchor="center")
-        lg = self.logo_img(44)
+        # anchored near the top third so the keypad never runs off the bottom of a short widget
+        box.place(relx=0.5, y=S(24), anchor="n")
+        lg = self.logo_img(38)
         if lg:
             self._lock_logo = lg
-            tk.Label(box, image=lg, bg=BG).pack(pady=(0, S(8)))
+            tk.Label(box, image=lg, bg=BG).pack(pady=(0, S(4)))
         tk.Label(box, text="Enter your PIN", font=F["semi"], fg=TXT, bg=BG).pack()
         dots = tk.Frame(box, bg=BG)
-        dots.pack(pady=S(14))
+        dots.pack(pady=S(9))
         self._dots = []
         for i in range(4):
-            d = tk.Canvas(dots, width=S(18), height=S(18), bg=BG, highlightthickness=0)
+            d = tk.Canvas(dots, width=S(16), height=S(16), bg=BG, highlightthickness=0)
             d.pack(side="left", padx=S(6))
             self._dots.append(d)
         self._paint_dots()
         self._lock_msg = tk.Label(box, text="", font=F["tiny"], fg=RED, bg=BG)
-        self._lock_msg.pack()
+        self._lock_msg.pack(pady=(0, S(2)))
         pad = tk.Frame(box, bg=BG)
-        pad.pack(pady=(S(8), 0))
+        pad.pack()
         keys = [("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("", "0", "⌫")]
         for r, row in enumerate(keys):
             for c, ch in enumerate(row):
                 if not ch:
                     continue
-                b = tk.Label(pad, text=ch, font=F["semi"], bg=SURF2, fg=TXT, width=3, pady=S(8),
+                b = tk.Label(pad, text=ch, font=F["semi"], bg=SURF2, fg=TXT, width=3, pady=S(6),
                              cursor="hand2")
-                b.grid(row=r, column=c, padx=S(5), pady=S(5), ipadx=S(4))
-                pillify(b, SURF2, HOVER, radius=S(10))
+                b.grid(row=r, column=c, padx=S(4), pady=S(4), ipadx=S(3))
+                pillify(b, SURF2, HOVER, radius=S(9))
                 b.bind("<Button-1>", lambda e, ch=ch: self._pin_key(ch))
 
     def _paint_dots(self):
