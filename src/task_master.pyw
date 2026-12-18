@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -1276,7 +1276,9 @@ def set_acrylic(win, tint, alpha=0x8C, moving=False):
         r, g, b = (int(tint[i:i + 2], 16) for i in (1, 3, 5))
         hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
         user32.SetWindowCompositionAttribute.argtypes = [wt.HWND, ctypes.c_void_p]
-        for state in ((3,) if moving else (4, 3)):  # acrylic, then plain blur as a fallback
+        if moving:
+            alpha = 0xE6                           # tinted glass, no blur: moving stays smooth
+        for state in ((2,) if moving else (4, 3)):  # acrylic, then plain blur as a fallback
             acc = ACCENT(state, 2, (alpha << 24) | (b << 16) | (g << 8) | r, 0)
             data = WCA(19, ctypes.cast(ctypes.pointer(acc), ctypes.c_void_p), ctypes.sizeof(acc))
             if user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)):
@@ -1300,10 +1302,13 @@ class GlassBack:
         t.title("")
         self.pos = None
         self.moving = None
+        self.dragging = False
+        self.light = False
         self.dx = self.dy = 0
+        self._to = None
         t.bind("<ButtonPress-1>", on_press or self.press)
         t.bind("<B1-Motion>", on_drag or self.drag)
-        t.bind("<ButtonRelease-1>", on_release or (lambda e: None))
+        t.bind("<ButtonRelease-1>", on_release or self.release)
         if on_menu:
             t.bind("<Button-3>", lambda e: on_menu())
         if on_enter:
@@ -1370,18 +1375,54 @@ class GlassBack:
             g = self.place()
         except tk.TclError:
             return
-        if old and (old[0], old[1]) != (g[0], g[1]):        # the window is moving
-            if self.moving is None:
-                set_acrylic(self.win, GLASS_TINT, moving=True)
-            else:
+        if old and (old[0], old[1]) != (g[0], g[1]) and not self.dragging:
+            # moved by its title bar: light glass while it moves, blur again when it stops
+            self.lighten()
+            if self.moving is not None:
                 self.win.after_cancel(self.moving)
-            self.moving = self.win.after(260, self.settle)
+            self.moving = self.win.after(450, self.settle)
         self.z()
+
+    def lighten(self):
+        if not self.light:
+            self.light = True
+            set_acrylic(self.win, GLASS_TINT, moving=True)
 
     def settle(self):
         self.moving = None
-        set_acrylic(self.win, GLASS_TINT)
+        if self.light and not self.dragging:
+            self.light = False
+            set_acrylic(self.win, GLASS_TINT)
         self.z()
+
+    def begin(self):
+        """A drag starts: switch to the light glass once (not on every mouse move)."""
+        self.dragging = True
+        if self.moving is not None:
+            self.win.after_cancel(self.moving)
+            self.moving = None
+        self.lighten()
+
+    def end(self):
+        self.dragging = False
+        try:
+            self.place()
+            self.win.after(60, self.settle)
+        except tk.TclError:
+            pass
+
+    def move_to(self, x, y):
+        """Moves are coalesced: at most one window move per ~frame, however fast the mouse is."""
+        self._target = (x, y)
+        if self._to is None:
+            self._to = self.win.after(8, self._apply)
+
+    def _apply(self):
+        self._to = None
+        try:
+            self.win.geometry("+%d+%d" % self._target)
+        except tk.TclError:
+            pass
 
     # default: clicking the glass focuses the window and drags it
     def press(self, e):
@@ -1392,10 +1433,13 @@ class GlassBack:
             pass
 
     def drag(self, e):
-        try:
-            self.win.geometry("+%d+%d" % (e.x_root - self.dx, e.y_root - self.dy))
-        except tk.TclError:
-            pass
+        if not self.dragging:
+            self.begin()
+        self.move_to(e.x_root - self.dx, e.y_root - self.dy)
+
+    def release(self, e):
+        if self.dragging:
+            self.end()
 
 
 F = {}
@@ -6051,9 +6095,21 @@ class App:
         self._dy = e.y_root - self.root.winfo_y()
 
     def drag_move(self, e):
-        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+        x, y = e.x_root - self._dx, e.y_root - self._dy
+        if self.glass:
+            if not self.glass.dragging:
+                self.glass.begin()
+            self.glass.move_to(x, y)
+        else:
+            self.root.geometry(f"+{x}+{y}")
 
     def drag_end(self, e):
+        if self.glass and self.glass.dragging:
+            if self.glass._to is not None:            # finish the last pending move first
+                self.root.after_cancel(self.glass._to)
+                self.glass._apply()
+                self.root.update_idletasks()
+            self.glass.end()
         self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
         save_cfg(self.cfg)
         self.glass_z()

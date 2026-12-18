@@ -1,3 +1,9 @@
+## 2.1.2
+
+- Graphics mode: dragging a glass window no longer glitches. While it moves it uses plain tinted
+  glass (no blur, so no lag or flicker), and switches back to the frosted blur once when you let go.
+- Window moves are bundled to at most one per frame, so dragging stays smooth and light on the PC.
+
 ## 2.1.1
 
 - Graphics mode: the widget can be dragged from anywhere on the glass again (clicks on the
