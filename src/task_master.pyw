@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -1244,21 +1244,25 @@ if GRAPHICS:
     # "Liquid glass": every background is see-through, so the frosted (blurred) desktop shows behind
     # the whole UI. The wallpaper's own colour is blended into the glass just a little.
     _avg = wallpaper_average() or "#30323a"
-    KEY = "#0a0c11"
+    GLASS_TINT = _mix("#14161c", _avg, 0.28)
+    # The see-through key colour is (almost) the colour the frosted glass ends up as. Antialiased
+    # text and round shapes are blended against it, so their edges melt into the glass instead of
+    # leaving dark fringes. Channels are nudged to odd values so no real UI colour can match it.
+    _g = _mix(_avg, GLASS_TINT, 0x8C / 255)
+    KEY = "#%02x%02x%02x" % tuple((int(_g[i:i + 2], 16) | 1) for i in (1, 3, 5))
     BG = KEY
     SURF = KEY
     SURF2 = _mix("#2b2f38", _avg, 0.12)        # buttons / chips stay solid so they read as controls
     HOVER = _mix("#3a3f4b", _avg, 0.12)
     BORDER = "#4a505c"
     GLASS_EDGE = "#565d6b"                     # thin light edge around glass panels
-    GLASS_TINT = _mix("#14161c", _avg, 0.28)
     SIDE = KEY
     SUB = "#b9c0cc"                            # lighter secondary text: readable on glass
     DIM = "#8f98a8"
 PALETTE = [BLUE, PURPLE, GREEN, AMBER, "#ec4899", "#14b8a6", "#f97316"]
 
 
-def set_acrylic(win, tint, alpha=0x8C):
+def set_acrylic(win, tint, alpha=0x8C, moving=False):
     """Windows 10/11 acrylic blur behind a window (only used in Graphics mode)."""
     if not IS_WIN:
         return False
@@ -1272,7 +1276,7 @@ def set_acrylic(win, tint, alpha=0x8C):
         r, g, b = (int(tint[i:i + 2], 16) for i in (1, 3, 5))
         hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
         user32.SetWindowCompositionAttribute.argtypes = [wt.HWND, ctypes.c_void_p]
-        for state in (4, 3):                       # acrylic, then plain blur as a fallback
+        for state in ((3,) if moving else (4, 3)):  # acrylic, then plain blur as a fallback
             acc = ACCENT(state, 2, (alpha << 24) | (b << 16) | (g << 8) | r, 0)
             data = WCA(19, ctypes.cast(ctypes.pointer(acc), ctypes.c_void_p), ctypes.sizeof(acc))
             if user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)):
@@ -1280,6 +1284,119 @@ def set_acrylic(win, tint, alpha=0x8C):
     except Exception:
         log("acrylic: " + traceback.format_exc())
     return False
+
+class GlassBack:
+    """Graphics mode helper for one glass window:
+    - an almost invisible window sits right behind it, so clicks on the see-through glass are not
+      lost to the desktop/app behind (you can drag the window from anywhere);
+    - while the window moves the cheaper blur is used (acrylic lags when moved), then acrylic again."""
+
+    def __init__(self, win, on_press=None, on_drag=None, on_release=None, on_menu=None, on_enter=None):
+        self.win = win
+        self.t = t = tk.Toplevel(win)
+        t.overrideredirect(True)
+        t.configure(bg="#000000")
+        t.attributes("-alpha", 0.01)          # not 0: a 0-alpha window would let clicks through
+        t.title("")
+        self.pos = None
+        self.moving = None
+        self.dx = self.dy = 0
+        t.bind("<ButtonPress-1>", on_press or self.press)
+        t.bind("<B1-Motion>", on_drag or self.drag)
+        t.bind("<ButtonRelease-1>", on_release or (lambda e: None))
+        if on_menu:
+            t.bind("<Button-3>", lambda e: on_menu())
+        if on_enter:
+            t.bind("<Enter>", on_enter)
+        win.bind("<Configure>", self.follow, add="+")
+        win.bind("<Map>", lambda e: e.widget is win and self.show(), add="+")
+        win.bind("<Unmap>", lambda e: e.widget is win and self.t.withdraw(), add="+")
+        win.bind("<FocusIn>", lambda e: self.z(), add="+")
+        win.bind("<Destroy>", lambda e: e.widget is win and self.close(), add="+")
+        self.show()
+
+    def hwnds(self):
+        try:
+            return (user32.GetParent(self.win.winfo_id()) or self.win.winfo_id(),
+                    user32.GetParent(self.t.winfo_id()) or self.t.winfo_id())
+        except tk.TclError:
+            return None, None
+
+    def show(self):
+        try:
+            if not self.win.winfo_ismapped():
+                return
+            self.place()
+            self.t.deiconify()
+            self.t.after(30, self.z)
+        except tk.TclError:
+            pass
+
+    def close(self):
+        try:
+            self.t.destroy()
+        except tk.TclError:
+            pass
+
+    def place(self):
+        w = self.win
+        g = (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+        if g != self.pos and g[2] > 1:
+            self.pos = g
+            self.t.geometry("%dx%d+%d+%d" % (g[2], g[3], g[0], g[1]))
+        return g
+
+    def z(self):
+        """Keep the catcher directly below its window (same topmost band)."""
+        if not IS_WIN:
+            return
+        h, c = self.hwnds()
+        if not h or not c:
+            return
+        user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+        user32.GetWindow.restype = wt.HWND
+        flags = 0x0013 | 0x0200 | 0x0400            # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER|NOSENDCHANGING
+        top = bool(user32.GetWindowLongW(h, -20) & 0x8)
+        if top != bool(user32.GetWindowLongW(c, -20) & 0x8):
+            user32.SetWindowPos(c, wt.HWND(-1 if top else -2), 0, 0, 0, 0, flags)
+        if user32.GetWindow(h, 2) != c:             # GW_HWNDNEXT = the window just below
+            user32.SetWindowPos(c, wt.HWND(h), 0, 0, 0, 0, flags)
+
+    def follow(self, e):
+        if e.widget is not self.win:
+            return
+        try:
+            old = self.pos
+            g = self.place()
+        except tk.TclError:
+            return
+        if old and (old[0], old[1]) != (g[0], g[1]):        # the window is moving
+            if self.moving is None:
+                set_acrylic(self.win, GLASS_TINT, moving=True)
+            else:
+                self.win.after_cancel(self.moving)
+            self.moving = self.win.after(260, self.settle)
+        self.z()
+
+    def settle(self):
+        self.moving = None
+        set_acrylic(self.win, GLASS_TINT)
+        self.z()
+
+    # default: clicking the glass focuses the window and drags it
+    def press(self, e):
+        try:
+            self.win.focus_force()
+            self.dx, self.dy = e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y()
+        except tk.TclError:
+            pass
+
+    def drag(self, e):
+        try:
+            self.win.geometry("+%d+%d" % (e.x_root - self.dx, e.y_root - self.dy))
+        except tk.TclError:
+            pass
+
 
 F = {}
 ICON_FONT = None
@@ -2213,7 +2330,8 @@ class TaskDialog:
         t.lift()
         t.focus_force()
         self.title_e.focus_set()
-        t.after(400, lambda: t.winfo_exists() and t.attributes("-topmost", False))
+        t.after(400, lambda: t.winfo_exists() and app.cfg.get("pin_mode") != "top"
+                and t.attributes("-topmost", False))
 
     # ---- date
     def _qval(self):
@@ -4939,12 +5057,16 @@ class App:
         self.build()
         # started by Windows with "Start minimized" on: stay in the tray until clicked
         start_hidden = IS_WIN and "--startup" in sys.argv and self.cfg.get("start_minimized", False)
+        self.glass = None
         if GRAPHICS:
             try:
                 self.root.attributes("-transparentcolor", KEY)
                 self.root.after(200, lambda: set_acrylic(self.root, GLASS_TINT))
+                self.glass = GlassBack(self.root, on_press=self.glass_press, on_drag=self.drag_move,
+                                       on_release=self.drag_end, on_menu=self.menu,
+                                       on_enter=lambda e: self.on_hover(e, True))
             except tk.TclError:
-                pass
+                log(traceback.format_exc())
         if not start_hidden:
             self.root.deiconify()
         self.root.update_idletasks()
@@ -5636,7 +5758,7 @@ class App:
             self.root.deiconify()
             self.visible = True
             self.root.after(150, lambda: (round_corners(self.root), self.apply_pin(),
-                                          GRAPHICS and set_acrylic(self.root, GLASS_TINT)))
+                                          GRAPHICS and set_acrylic(self.root, GLASS_TINT), self.glass_z()))
             if self.cfg.get("pin_mode") != "top":
                 self.root.after(200, self.push_bottom)
 
@@ -5679,6 +5801,7 @@ class App:
             w._glass = True
             w.attributes("-transparentcolor", KEY)
             w.after(60, lambda: set_acrylic(w, GLASS_TINT))
+            w._glassback = GlassBack(w)
         except tk.TclError:
             pass
 
@@ -5831,14 +5954,29 @@ class App:
         """Pure Win32 (safe to call from the hook)."""
         mode = self.cfg.get("pin_mode", "desktop")
         h = getattr(self, "my_hwnd", None)
-        if mode == "top" or not h or not fg:
+        if not h or not fg:
             return
         pid = wt.DWORD()
         user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-        if pid.value == os.getpid():
-            return                                    # you're using the widget / its dialogs
         flags = 0x0013 | 0x0200 | 0x0400              # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER|NOSENDCHANGING
         topmost = bool(user32.GetWindowLongW(h, -20) & 0x8)       # WS_EX_TOPMOST
+        if pid.value == os.getpid():
+            # one of our own windows (menu, settings, calendar, a dialog) became active:
+            # it must always be in front of the widget, never hidden behind it
+            catcher = self.glass.hwnds()[1] if self.glass else None
+            if fg not in (h, catcher) and class_name(fg) != "Shell_TrayWnd":
+                fg_top = bool(user32.GetWindowLongW(fg, -20) & 0x8)
+                if mode == "top":
+                    if not fg_top:
+                        user32.SetWindowPos(fg, wt.HWND(-1), 0, 0, 0, 0, flags)   # above the pinned widget
+                elif topmost:
+                    user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)        # widget gives way
+                    if not fg_top:
+                        user32.SetWindowPos(h, wt.HWND(fg), 0, 0, 0, 0, flags)    # ...right behind it
+                self.glass_z()
+            return                                    # you're using the widget / its dialogs
+        if mode == "top":
+            return
         if mode == "desktop" and class_name(fg) in ("Progman", "WorkerW"):
             if not topmost:                                       # desktop shown -> come above it (once)
                 user32.SetWindowPos(h, wt.HWND(-1), 0, 0, 0, 0, flags)
@@ -5846,6 +5984,7 @@ class App:
             if topmost:
                 user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)  # drop topmost (once)
             self.sit_on_desktop(h, flags)
+        self.glass_z()
 
     def sit_on_desktop(self, h, flags):
         """Put the widget right above the desktop/wallpaper but below every app.
@@ -5863,6 +6002,8 @@ class App:
             w = cur
             cur = user32.GetWindow(cur, 3)
         above = user32.GetWindow(w, 3)
+        if self.glass and above and above == self.glass.hwnds()[1]:
+            above = user32.GetWindow(above, 3)       # our own click-catcher sits right under the widget
         if above == h:
             return                                   # already in place
         if above:
@@ -5880,10 +6021,10 @@ class App:
         except tk.TclError:
             pass
 
-    def on_hover(self, e):
+    def on_hover(self, e, glass=False):
         """Mouse over the widget: take keyboard focus so the scroll wheel works,
         but only when you're on the desktop (never steal focus from an app you're typing in)."""
-        if e.widget is not self.root or not IS_WIN:
+        if (e.widget is not self.root and not glass) or not IS_WIN:
             return
         fg = user32.GetForegroundWindow()
         if not fg:
@@ -5894,6 +6035,17 @@ class App:
             self.grab_focus()
 
     # ---------- drag ----------
+    def glass_press(self, e):
+        self.grab_focus()
+        self.drag_start(e)
+
+    def glass_z(self):
+        if self.glass:
+            try:
+                self.glass.z()
+            except Exception:
+                pass
+
     def drag_start(self, e):
         self._dx = e.x_root - self.root.winfo_x()
         self._dy = e.y_root - self.root.winfo_y()
@@ -5904,6 +6056,7 @@ class App:
     def drag_end(self, e):
         self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
         save_cfg(self.cfg)
+        self.glass_z()
         if self.cfg.get("pin_mode") in ("desktop", "bottom"):
             self.root.after(50, self.push_bottom)
 

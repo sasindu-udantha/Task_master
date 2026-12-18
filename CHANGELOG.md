@@ -1,3 +1,13 @@
+## 2.1.1
+
+- Graphics mode: the widget can be dragged from anywhere on the glass again (clicks on the
+  see-through glass no longer fall through to the desktop), also Settings / Calendar windows.
+- Graphics mode: no more dark fringes around text and round shapes – edges now blend into the glass.
+- Graphics mode: smoother moving – a lighter blur is used while a window moves, acrylic comes back
+  when it stops.
+- Menus, Settings, Calendar and task dialogs always open in front of the widget (they could end up
+  behind it when the desktop was showing or the widget was pinned "On top").
+
 ## Task Master 2.1.0
 
 - **Graphics mode** (Settings → Appearance, also asked in the installer and on first start; off by default):
