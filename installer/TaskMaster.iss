@@ -79,7 +79,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Type: filesandordirs; Name: "{app}"
 
 [Code]
-procedure InitializeUninstall();
+function InitializeUninstall(): Boolean;
 var
   DataDir: string;
 begin
@@ -89,6 +89,7 @@ begin
     SaveStringToFile(DataDir + '\DISABLE_GUARDIAN.txt', 'uninstalling', False);
   RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName} Guardian');
   Sleep(3500);
+  Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
