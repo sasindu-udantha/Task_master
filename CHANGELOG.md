@@ -1,3 +1,12 @@
+## Task Master 2.1.0
+
+- **Graphics mode** (Settings → Appearance, also asked in the installer and on first start; off by default):
+  glass background that shows your wallpaper blurred (Windows acrylic), and colours picked from your wallpaper
+- Off = **full performance mode** with the flat dark look and no GPU use
+- **Add task** button is now above the screen-time card
+- New setting to **hide the screen-time card**
+- The task list is only redrawn when something on it actually changed
+
 ## Task Master 2.0.4
 
 - New setting **Start minimized** (Settings → Updates & system): when Windows starts Task Master, it waits in the tray instead of showing the widget. Click the tray icon to show it.

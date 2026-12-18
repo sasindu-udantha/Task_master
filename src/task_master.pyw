@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.1.0"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -410,6 +410,7 @@ DEFAULT_CFG = {
     "policy_accepted": 0,        # version of the privacy notice the user accepted
     "auto_update": True,
     "start_minimized": False,
+    "show_screen_card": True,
     "skip_version": "",
     "hide_capture": False,       # hide every Task Master window from screen recorders / screenshots
     "toast_pos": "br",           # tl tc tr bl bc br
@@ -1140,7 +1141,119 @@ RED = "#f05252"
 AMBER = "#f5a524"
 NV = "#76b900"
 PURPLE = "#8b5cf6"
+
+
+# ----------------------------------------------------------------------------
+# Graphics mode (opt-in): glass (acrylic blur) background + colours taken from your wallpaper.
+# Off = full performance mode: flat dark theme, no GPU work at all.
+# Decided once at start (changing it restarts Task Master), so it costs nothing while running.
+# ----------------------------------------------------------------------------
+def _hex(c):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v)))) for v in c)
+
+
+def _mix(a, b, t):
+    a = tuple(int(a[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(b[i:i + 2], 16) for i in (1, 3, 5))
+    return _hex([a[i] + (b[i] - a[i]) * t for i in range(3)])
+
+
+def graphics_enabled():
+    cfg = load_cfg()
+    if "graphics" in cfg:
+        return bool(cfg["graphics"])
+    if IS_WIN:                                     # chosen in the installer
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Task Master") as k:
+                return bool(winreg.QueryValueEx(k, "GraphicsMode")[0])
+        except OSError:
+            pass
+    return False
+
+
+def wallpaper_accent():
+    """The most colourful tone of the desktop wallpaper (e.g. pink for a pink sunset)."""
+    import colorsys
+    paths = []
+    if IS_WIN:
+        buf = ctypes.create_unicode_buffer(520)
+        if user32.SystemParametersInfoW(0x0073, 520, buf, 0) and buf.value:   # SPI_GETDESKWALLPAPER
+            paths.append(buf.value)
+        paths.append(os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Themes\TranscodedWallpaper"))
+    for pth in paths:
+        try:
+            from PIL import Image
+            im = Image.open(pth).convert("RGB")
+            im.thumbnail((48, 48))
+            hx = hy = wsum = 0.0
+            vs, ss = [], []
+            for r, g, b in im.getdata():
+                h, s_, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                w = s_ * s_ * v
+                if w < 0.02:
+                    continue
+                hx += math.cos(h * 2 * math.pi) * w
+                hy += math.sin(h * 2 * math.pi) * w
+                wsum += w
+                vs.append(v)
+                ss.append(s_)
+            if wsum <= 0:
+                continue
+            h = (math.atan2(hy, hx) / (2 * math.pi)) % 1.0
+            s_ = min(0.75, max(0.5, sorted(ss)[len(ss) // 2] + 0.2))
+            r, g, b = colorsys.hsv_to_rgb(h, s_, 0.95)
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            if lum > 0.62:                         # keep white text readable on it
+                r, g, b = colorsys.hsv_to_rgb(h, s_, 0.95 * 0.62 / lum)
+            return _hex((r * 255, g * 255, b * 255))
+        except Exception:
+            continue
+    return None
+
+
+GRAPHICS = False
+GLASS_TINT = None
+try:
+    GRAPHICS = IS_WIN and graphics_enabled()
+except Exception:
+    GRAPHICS = False
+if GRAPHICS:
+    _acc = wallpaper_accent() or "#7c6cff"
+    KEY = "#0a0c11"                 # painted see-through -> the blurred wallpaper shows there
+    BG = KEY
+    SURF = _mix("#191c23", _acc, 0.10)
+    SURF2 = _mix("#22262f", _acc, 0.16)
+    HOVER = _mix("#2a2f3a", _acc, 0.24)
+    BORDER = _mix("#2c313a", _acc, 0.25)
+    SUB = _mix(SUB, _acc, 0.18)
+    BLUE = _acc
+    GLASS_TINT = _mix("#101218", _acc, 0.22)
 PALETTE = [BLUE, PURPLE, GREEN, AMBER, "#ec4899", "#14b8a6", "#f97316"]
+
+
+def set_acrylic(win, tint, alpha=0xB4):
+    """Windows 10/11 acrylic blur behind a window (only used in Graphics mode)."""
+    if not IS_WIN:
+        return False
+    try:
+        class ACCENT(ctypes.Structure):
+            _fields_ = [("AccentState", ctypes.c_int), ("AccentFlags", ctypes.c_int),
+                        ("GradientColor", ctypes.c_uint), ("AnimationId", ctypes.c_int)]
+
+        class WCA(ctypes.Structure):
+            _fields_ = [("Attribute", ctypes.c_int), ("Data", ctypes.c_void_p), ("SizeOfData", ctypes.c_size_t)]
+        r, g, b = (int(tint[i:i + 2], 16) for i in (1, 3, 5))
+        hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
+        user32.SetWindowCompositionAttribute.argtypes = [wt.HWND, ctypes.c_void_p]
+        for state in (4, 3):                       # acrylic, then plain blur as a fallback
+            acc = ACCENT(state, 2, (alpha << 24) | (b << 16) | (g << 8) | r, 0)
+            data = WCA(19, ctypes.cast(ctypes.pointer(acc), ctypes.c_void_p), ctypes.sizeof(acc))
+            if user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)):
+                return True
+    except Exception:
+        log("acrylic: " + traceback.format_exc())
+    return False
 
 F = {}
 ICON_FONT = None
@@ -3522,9 +3635,16 @@ class SettingsWin:
         app, S, c = self.app, self.app.S, self.app.cfg
         self.title("Appearance")
         k = self.card()
+        r = self.row(k, "Graphics mode", "Glass (blurred) background and colours from your wallpaper. Uses a little "
+                     "GPU. Off = full performance mode. Task Master restarts to apply.", first=True)
+        Toggle(r, app, GRAPHICS, lambda v: (app.set_cfg("graphics", v), app.root.after(400, app.restart)),
+               SURF).pack()
+        k = self.card()
         self.slider(k, "Transparency", 30, 100, int(c["alpha"] * 100), lambda v: app.set_alpha(v / 100),
                     fmt=lambda v: f"{v}%", first=True)
         self.slider(k, "Widget height", 380, 900, c["h"], app.set_height, res=10, fmt=lambda v: f"{v}px")
+        self.toggle(k, "Screen time card", "show_screen_card", "Show today's screen time under your tasks",
+                    lambda v: app.show_card(v))
         r = self.row(k, "Where it sits", "Desktop: behind your apps, shown when you look at the desktop")
         chips(r, app, [("desktop", "Desktop"), ("bottom", "Behind apps"), ("top", "On top")],
               c["pin_mode"], app.set_pin, SURF).pack()
@@ -3678,6 +3798,9 @@ class WelcomeDialog:
             Toggle(fr, app, val, setter, BG).pack(side="right")
         opt("Start Task Master when Windows starts", False, lambda v: setattr(self, "startup", v))
         opt("Check for updates automatically", True, lambda v: setattr(self, "autoupd", v))
+        self.graphics = GRAPHICS
+        opt("Graphics mode (glass look + wallpaper colours, uses a little GPU)", GRAPHICS,
+            lambda v: setattr(self, "graphics", v))
         br = tk.Frame(t, bg=BG)
         br.pack(fill="x", padx=pad, pady=(S(16), pad))
         ok = tk.Label(br, text="Accept & continue", font=F["semi"], bg=GREEN, fg="#06210f", padx=S(20),
@@ -3703,7 +3826,10 @@ class WelcomeDialog:
         app.cfg["policy_accepted"] = POLICY_VERSION
         app.cfg["startup"] = self.startup
         app.cfg["auto_update"] = self.autoupd
+        app.cfg["graphics"] = self.graphics
         save_cfg(app.cfg)
+        if self.graphics != GRAPHICS:
+            app.root.after(800, app.restart)
         set_startup(self.startup)
         self.t.grab_release()
         self.t.destroy()
@@ -4784,6 +4910,12 @@ class App:
         self.build()
         # started by Windows with "Start minimized" on: stay in the tray until clicked
         start_hidden = IS_WIN and "--startup" in sys.argv and self.cfg.get("start_minimized", False)
+        if GRAPHICS:
+            try:
+                self.root.attributes("-transparentcolor", KEY)
+                self.root.after(200, lambda: set_acrylic(self.root, GLASS_TINT))
+            except tk.TclError:
+                pass
         if not start_hidden:
             self.root.deiconify()
         self.root.update_idletasks()
@@ -4910,9 +5042,14 @@ class App:
         self.t_scroll = ScrollArea(f, BG, step=S(20))
         self.t_scroll.pack(fill="both", expand=True, pady=(S(8), S(6)))
 
+        add = tk.Label(f, text="+   Add task", font=F["semi"], bg=SURF, fg=TXT, pady=S(9), cursor="hand2")
+        add.pack(fill="x", padx=S(6), pady=(0, S(6)))
+        add.bind("<Button-1>", lambda e: self.open_add())
+        pillify(add, SURF, HOVER, radius=S(10), stretch=True)
         # screen time summary card (click -> full Screen time view)
         card = self.t_card = tk.Frame(f, bg=SURF, cursor="hand2")
-        card.pack(fill="x", padx=S(6), pady=(0, S(6)))
+        if self.cfg.get("show_screen_card", True):
+            card.pack(fill="x", padx=S(6), pady=(0, S(6)))
         left = tk.Frame(card, bg=SURF)
         left.pack(side="left", fill="y", padx=(S(12), 0), pady=S(9))
         l0 = tk.Label(left, text="SCREEN TIME TODAY", font=F["tiny_b"], fg=DIM, bg=SURF, anchor="w")
@@ -4929,10 +5066,6 @@ class App:
             w.bind("<Enter>", lambda e: [x.config(bg=HOVER) for x in cws])
             w.bind("<Leave>", lambda e: [x.config(bg=SURF) for x in cws])
 
-        add = tk.Label(f, text="+   Add task", font=F["semi"], bg=SURF, fg=TXT, pady=S(9), cursor="hand2")
-        add.pack(fill="x", padx=S(6), pady=(0, S(4)))
-        add.bind("<Button-1>", lambda e: self.open_add())
-        pillify(add, SURF, HOVER, radius=S(10), stretch=True)
         return f
 
     def draw_bar(self):
@@ -4987,15 +5120,21 @@ class App:
         tk.Label(parent, text=text.upper(), font=F["tiny_b"], fg=DIM, bg=bg, anchor="w").pack(
             fill="x", padx=self.S(8), pady=(self.S(top), self.S(3)))
 
-    def refresh_tasks(self):
+    def refresh_tasks(self, force=False):
         S = self.S
         sa = self.t_scroll
-        sa.clear()
         now = time.time()
         t0 = date_ts(dt.date.today())
         today = self.store.tasks_range(t0, t0 + 86400)
         # Bucket list: tasks from earlier days that were never done (last 30 days)
         missed = [t for t in self.store.tasks_range(t0 - 30 * 86400, t0) if not t["done"]]
+        sig = (t0, int(now // 60), self.cfg.get("bucket_open", True), len(self.rules),
+               tuple((t["id"], t["title"], t["done"], t["start_ts"], t["end_ts"], t.get("all_day"))
+                     for t in today + missed))
+        if not force and sig == getattr(self, "_tasks_sig", None):
+            return                                   # nothing on screen would change: skip the redraw
+        self._tasks_sig = sig
+        sa.clear()
         if missed:
             open_ = self.cfg.get("bucket_open", True)
             hd = tk.Frame(sa.inner, bg=BG, cursor="hand2")
@@ -5013,7 +5152,7 @@ class App:
             cnt.place(relx=1.0, x=-S(12), rely=0.5, anchor="e")
             for w in (hd, box, arrow, lab, cnt):
                 w.bind("<Button-1>", lambda e: (self.set_cfg("bucket_open", not self.cfg.get("bucket_open", True)),
-                                                self.refresh_tasks()))
+                                                self.refresh_tasks(force=True)))
             if open_:
                 for t in reversed(missed):
                     self.task_row(sa.inner, t, now, show_date=True, bg="#1f1416", bucket=True)
@@ -5035,6 +5174,8 @@ class App:
 
     def update_card(self):
         S = self.S
+        if not self.t_card.winfo_ismapped() and not self.cfg.get("show_screen_card", True):
+            return
         self.tracker.flush()
         day = dt.date.today().strftime("%Y-%m-%d")
         row = self.store.day_row(day)
@@ -5459,7 +5600,8 @@ class App:
         else:
             self.root.deiconify()
             self.visible = True
-            self.root.after(150, lambda: (round_corners(self.root), self.apply_pin()))
+            self.root.after(150, lambda: (round_corners(self.root), self.apply_pin(),
+                                          GRAPHICS and set_acrylic(self.root, GLASS_TINT)))
             if self.cfg.get("pin_mode") != "top":
                 self.root.after(200, self.push_bottom)
 
@@ -5490,6 +5632,13 @@ class App:
             self.h_avatar.pack_forget()
             if g is not None and not self.h_signin.winfo_ismapped():
                 self.h_signin.pack(side="right", padx=(0, self.S(6)))
+
+    def show_card(self, on):
+        if on and not self.t_card.winfo_ismapped():
+            self.t_card.pack(fill="x", padx=self.S(6), pady=(0, self.S(6)))
+            self.update_card()
+        elif not on:
+            self.t_card.pack_forget()
 
     def sync_now(self):
         """Double-click on the Tasks icon: check Google Calendar right away."""

@@ -46,6 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "graphics"; Description: "Graphics mode: glass look with colours from your wallpaper (uses a little GPU). Leave off for full performance."; GroupDescription: "Look:"; Flags: unchecked
 
 [Files]
 Source: "..\dist\TaskMaster\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -66,6 +67,9 @@ Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; F
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExe}"; Flags: runhidden; RunOnceId: "StopApp"
 
 [Registry]
+; Graphics mode chosen in the installer (Task Master reads it on first start; change it later in Settings)
+Root: HKCU; Subkey: "Software\Task Master"; ValueType: dword; ValueName: "GraphicsMode"; ValueData: "1"; Tasks: graphics; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Task Master"; ValueType: dword; ValueName: "GraphicsMode"; ValueData: "0"; Tasks: not graphics; Flags: uninsdeletekey
 ; remove "Start with Windows" if the user turned it on in the app
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName}"; Flags: uninsdeletevalue dontcreatekey
 
