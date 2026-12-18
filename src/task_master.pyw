@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -6691,47 +6691,50 @@ class App:
                 self.lock_frame.destroy()
             except tk.TclError:
                 pass
-        f = self.lock_frame = tk.Frame(self.root, bg=BG)
+        LB, LS, LH = "#111318", "#272c36", "#333948"   # solid lock screen (never glass)
+        f = self.lock_frame = tk.Frame(self.root, bg=LB)
         f.place(x=0, y=0, relwidth=1, relheight=1)
         f.lift()
-        box = tk.Frame(f, bg=BG)
-        # anchored near the top third so the keypad never runs off the bottom of a short widget
-        box.place(relx=0.5, y=S(24), anchor="n")
-        lg = self.logo_img(38)
+        f.bind("<Button-1>", lambda e: "break")        # swallow clicks on the blank area
+        box = tk.Frame(f, bg=LB)
+        box.place(relx=0.5, rely=0.5, anchor="center")
+        lg = self.logo_img(40)
         if lg:
             self._lock_logo = lg
-            tk.Label(box, image=lg, bg=BG).pack(pady=(0, S(4)))
-        tk.Label(box, text="Enter your PIN", font=F["semi"], fg=TXT, bg=BG).pack()
-        dots = tk.Frame(box, bg=BG)
-        dots.pack(pady=S(9))
+            tk.Label(box, image=lg, bg=LB).pack(pady=(0, S(6)))
+        tk.Label(box, text="Enter your PIN", font=F["semi"], fg=TXT, bg=LB).pack()
+        dots = tk.Frame(box, bg=LB)
+        dots.pack(pady=S(11))
         self._dots = []
         for i in range(4):
-            d = tk.Canvas(dots, width=S(16), height=S(16), bg=BG, highlightthickness=0)
+            d = tk.Canvas(dots, width=S(16), height=S(16), bg=LB, highlightthickness=0)
             d.pack(side="left", padx=S(6))
             self._dots.append(d)
+        self._dot_bg = LB
         self._paint_dots()
-        self._lock_msg = tk.Label(box, text="", font=F["tiny"], fg=RED, bg=BG)
-        self._lock_msg.pack(pady=(0, S(2)))
-        pad = tk.Frame(box, bg=BG)
+        self._lock_msg = tk.Label(box, text="", font=F["tiny"], fg=RED, bg=LB)
+        self._lock_msg.pack(pady=(0, S(4)))
+        pad = tk.Frame(box, bg=LB)
         pad.pack()
         keys = [("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("", "0", "⌫")]
         for r, row in enumerate(keys):
             for c, ch in enumerate(row):
                 if not ch:
                     continue
-                b = tk.Label(pad, text=ch, font=F["semi"], bg=SURF2, fg=TXT, width=3, pady=S(6),
+                b = tk.Label(pad, text=ch, font=F["semi"], bg=LS, fg=TXT, width=3, pady=S(7),
                              cursor="hand2")
-                b.grid(row=r, column=c, padx=S(4), pady=S(4), ipadx=S(3))
-                pillify(b, SURF2, HOVER, radius=S(9))
+                b.grid(row=r, column=c, padx=S(5), pady=S(5), ipadx=S(4))
+                pillify(b, LS, LH, radius=S(10))
                 b.bind("<Button-1>", lambda e, ch=ch: self._pin_key(ch))
 
     def _paint_dots(self):
         S = self.S
+        bg = getattr(self, "_dot_bg", BG)
         for i, d in enumerate(self._dots):
             d.delete("all")
             on = i < len(self._pin_buf)
             d.create_image(0, 0, anchor="nw",
-                           image=aa_shape(S(18), S(18), S(9), BLUE if on else SURF2, BG))
+                           image=aa_shape(S(16), S(16), S(8), BLUE if on else "#39404c", bg))
 
     def _pin_key(self, ch):
         if ch == "⌫":

@@ -1,3 +1,9 @@
+## 2.2.2
+
+- Fixed: in Graphics mode the PIN screen showed no number pad (the glass made the keys see-through).
+  The lock screen is now a solid panel, so the keypad is always clearly visible and your data stays
+  hidden behind it. The keypad is centred and fits every widget size.
+
 ## 2.2.1
 
 - PIN keypad no longer runs off the bottom edge – it now fits even on a short widget.
