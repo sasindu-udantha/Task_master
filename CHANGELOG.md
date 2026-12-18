@@ -1,3 +1,19 @@
+## 2.2.0
+
+- **PIN lock** (Settings → Privacy): lock Task Master behind a 4-digit PIN, entered on a keypad. Your tasks
+  and screen time stay hidden until it's typed. Optional auto-lock after about a minute idle, and a "Lock now"
+  button. (The PIN is stored only as a salted hash – never the digits. JSON day-files stay readable as before.)
+- **Hide "Exit" from the ⋯ menu** (Settings → Updates & system): when off, Task Master can be closed only
+  from its taskbar tray icon.
+- **Focus lock / hard close** (Settings → Updates & system, off by default): makes the app very hard to close
+  on purpose – closing needs three correctly typed 20-character codes (a mistake adds a 1-minute wait, 30s
+  between codes). An openly named helper, "Task Master Guardian", re-opens Task Master if it's closed another
+  way, including from Task Manager or after a reboot. You agree each time you turn it on; turning it off needs
+  the same test. Recovery: a `DISABLE_GUARDIAN.txt` file in the data folder, or uninstalling.
+- Fixed: deleting a task did nothing (a regression from 2.0.1). Delete works again everywhere, including
+  "only this one" / "this & all future" for repeating tasks, and the change reaches Google Calendar.
+- Fixed: the widget could jump above your other apps after using its menu or a dialog.
+
 ## 2.1.3
 
 - Fixed: deleting a task did nothing (the delete step had gone missing in 2.0.1). Delete works again

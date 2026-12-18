@@ -20,8 +20,18 @@ It installs for your user only (no admin rights) in `%LOCALAPPDATA%\Programs\Tas
 ## Privacy
 Everything stays on your PC unless you sign in with Google. See [PRIVACY.md](PRIVACY.md).
 
+## Focus lock (hard close)
+Optional (Settings → Updates & system). It makes Task Master very hard to close on purpose, to help you
+stay on task: closing needs three 20-character codes, and an openly named helper, **Task Master Guardian**,
+re-opens the app if it is closed any other way. You agree to this each time you turn it on, and turning it
+off needs the same three-code test. Nothing is hidden or disguised.
+
+**Recovery:** if you ever need to stop the guardian, create an empty file named `DISABLE_GUARDIAN.txt` in
+your data folder (`%APPDATA%\Task Master`), or just uninstall Task Master — the uninstaller stops it for you.
+
 ## Uninstall
 Windows **Settings → Apps → Task Master → Uninstall**. You will be asked whether to keep your data.
+Uninstalling also stops Focus lock and its guardian.
 
 ## Build it yourself
 ```

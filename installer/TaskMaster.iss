@@ -72,11 +72,25 @@ Root: HKCU; Subkey: "Software\Task Master"; ValueType: dword; ValueName: "Graphi
 Root: HKCU; Subkey: "Software\Task Master"; ValueType: dword; ValueName: "GraphicsMode"; ValueData: "0"; Tasks: not graphics; Flags: uninsdeletekey
 ; remove "Start with Windows" if the user turned it on in the app
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName}"; Flags: uninsdeletevalue dontcreatekey
+; remove the Focus-lock guardian's auto-start if it was turned on
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName} Guardian"; Flags: uninsdeletevalue dontcreatekey
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+procedure InitializeUninstall();
+var
+  DataDir: string;
+begin
+  // Stop the Focus-lock guardian before anything else, so it can't re-open Task Master.
+  DataDir := ExpandConstant('{userappdata}\Task Master');
+  if DirExists(DataDir) then
+    SaveStringToFile(DataDir + '\DISABLE_GUARDIAN.txt', 'uninstalling', False);
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppName} Guardian');
+  Sleep(3500);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
@@ -88,6 +102,8 @@ begin
       if MsgBox('Also delete your tasks, screen-time history, settings and Google sign-in?' + #13#10 + #13#10 +
                 'Choose No to keep them for the next time you install Task Master.',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        DelTree(DataDir, True, True, True);
+        DelTree(DataDir, True, True, True)
+    else
+      DeleteFile(DataDir + '\DISABLE_GUARDIAN.txt');
   end;
 end;

@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.2.0"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -120,6 +120,8 @@ if IS_WIN:
     kernel32.SetPriorityClass.argtypes = [wt.HANDLE, wt.DWORD]
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
     kernel32.CreateMutexW.restype = wt.HANDLE
+    kernel32.OpenMutexW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    kernel32.OpenMutexW.restype = wt.HANDLE
     WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG,
                                       wt.DWORD, wt.DWORD)
     user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, WINEVENTPROC, wt.DWORD,
@@ -320,6 +322,111 @@ def set_startup(enable):
         log(f"startup setting failed: {e}")
 
 
+# ---- PIN lock ---------------------------------------------------------------
+def pin_hash(pin):
+    salt = secrets.token_hex(8)
+    h = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120000).hex()
+    return f"{salt}${h}"
+
+
+def pin_verify(pin, stored):
+    try:
+        salt, h = stored.split("$", 1)
+        calc = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120000).hex()
+        return secrets.compare_digest(calc, h)
+    except Exception:
+        return False
+
+
+# ---- Focus lock / guardian --------------------------------------------------
+# A second, openly named process ("Task Master Guardian") that restarts Task Master if it is
+# closed while Focus lock is on. The user turns this on themselves and agrees to it first. It is
+# NOT disguised or hidden from the system. A plain recovery hatch (a file named
+# DISABLE_GUARDIAN.txt in the data folder) always makes the guardian stand down.
+GUARD_MUTEX = "TaskMaster_Guardian"
+GUARD_RUN_NAME = APP_NAME + " Guardian"
+GUARD_OFF = os.path.join(BASE, "guardian_off")       # app is exiting on purpose -> don't restart
+GUARD_PANIC = os.path.join(BASE, "DISABLE_GUARDIAN.txt")   # recovery hatch
+
+
+def guardian_command():
+    if FROZEN:
+        return f'"{SCRIPT}" --guardian'
+    return f'"{pythonw_exe()}" "{SCRIPT}" --guardian'
+
+
+def set_guardian_startup(enable):
+    if not IS_WIN:
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, GUARD_RUN_NAME, 0, winreg.REG_SZ, guardian_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, GUARD_RUN_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError as e:
+        log(f"guardian startup failed: {e}")
+
+
+def mutex_alive(name):
+    if not IS_WIN:
+        return False
+    h = kernel32.OpenMutexW(0x00100000, False, name)   # SYNCHRONIZE
+    if h:
+        kernel32.CloseHandle(h)
+        return True
+    return False
+
+
+def _launch(args):
+    try:
+        subprocess.Popen(args, close_fds=True, cwd=APP_DIR,
+                         creationflags=(0x00000008 | 0x00000200) if IS_WIN else 0)
+    except Exception:
+        log("launch failed: " + traceback.format_exc())
+
+
+def spawn_main():
+    _launch([SCRIPT] if FROZEN else [pythonw_exe(), SCRIPT])
+
+
+def spawn_guardian():
+    _launch([SCRIPT, "--guardian"] if FROZEN else [pythonw_exe(), SCRIPT, "--guardian"])
+
+
+def run_guardian():
+    """Watchdog, no window: bring Task Master back if it is closed while Focus lock is on."""
+    if IS_WIN:
+        kernel32.CreateMutexW(None, False, GUARD_MUTEX)
+        if ctypes.get_last_error() == 183:            # another guardian already runs
+            return
+    time.sleep(3)
+    while True:
+        try:
+            if os.path.exists(GUARD_PANIC):
+                break                                 # recovery hatch -> stand down
+            if os.path.exists(GUARD_OFF):
+                try:
+                    os.remove(GUARD_OFF)
+                except OSError:
+                    pass
+                break                                 # the app was closed on purpose
+            if not mutex_alive(MUTEX_NAME):
+                time.sleep(1)
+                if os.path.exists(GUARD_OFF) or os.path.exists(GUARD_PANIC):
+                    continue
+                if not mutex_alive(MUTEX_NAME):
+                    spawn_main()
+                    time.sleep(6)
+        except Exception:
+            log("guardian: " + traceback.format_exc())
+        time.sleep(2)
+
+
 def migrate_old_install():
     """Bring tasks + screen time from the old FocusDesk folder, and remove its old shortcuts."""
     if os.path.exists(DB_PATH):
@@ -415,6 +522,10 @@ DEFAULT_CFG = {
     "hide_capture": False,       # hide every Task Master window from screen recorders / screenshots
     "toast_pos": "br",           # tl tc tr bl bc br
     "cal_view": "week",          # day week month schedule
+    "pin": "",                   # PIN lock (stored as a salted hash, never the digits)
+    "lock_idle": True,           # re-lock after ~1 minute with no activity
+    "menu_exit": True,           # show "Exit Task Master" in the ⋯ menu
+    "hard_close": False,         # Focus lock: very hard to close + a guardian restarts it
 }
 
 
@@ -3903,7 +4014,24 @@ class SettingsWin:
         self.toggle(k, "Hide from screen recording", "hide_capture",
                     "OBS, Game Bar, Discord, Snipping Tool won't capture Task Master. You still see it.",
                     lambda v: app.apply_capture(), first=True)
-        r = self.row(k, "Your data folder", BASE)
+        k = self.card()
+        has = bool(app.cfg.get("pin"))
+        r = self.row(k, "PIN lock", "Locked \u2014 the PIN is needed to see your tasks and screen time"
+                     if has else "Lock Task Master behind a 4-digit PIN", first=True)
+        if has:
+            self.button(r, "Change", lambda: PinDialog(app, "change", on_done=lambda: self.show("privacy")))
+            self.button(r, "Remove", lambda: PinDialog(app, "remove", on_done=lambda: self.show("privacy")),
+                        fg=RED)
+        else:
+            self.button(r, "Set PIN", lambda: PinDialog(app, "set", on_done=lambda: self.show("privacy")),
+                        BLUE, "#6a9dff", "white")
+        if has:
+            self.toggle(k, "Auto-lock when idle", "lock_idle",
+                        "Lock again after about a minute with no activity")
+            r = self.row(k, "Lock now")
+            self.button(r, "Lock", lambda: (app.lock(), self.close()))
+        k = self.card()
+        r = self.row(k, "Your data folder", BASE, first=True)
         self.button(r, "Open", app.open_folder)
         r = self.row(k, "Privacy notice", "What Task Master records and what it sends")
         self.button(r, "Read", lambda: WelcomeDialog(app, readonly=True))
@@ -3922,6 +4050,20 @@ class SettingsWin:
                     "When Windows starts it, Task Master waits in the tray (click the tray icon to show it)")
         r = self.row(k, "Restart Task Master")
         self.button(r, "Restart", app.restart)
+        self.toggle(k, "Show Exit in the menu", "menu_exit",
+                    "Turn off to close Task Master only from its taskbar tray icon")
+        k = self.card()
+        on = bool(app.cfg.get("hard_close"))
+        r = self.row(k, "Focus lock (hard close)",
+                     "ON \u2014 closing needs three 20-character codes; a guardian re-opens Task Master"
+                     if on else "Make Task Master very hard to close, to help you stay on task", first=True)
+        if on:
+            self.button(r, "Turn off", lambda: HardCloseChallenge(
+                app, verb="turn Focus lock off",
+                on_pass=lambda: (app.disable_hard_close(), self.show("about"))), fg=RED)
+        else:
+            self.button(r, "Turn on", lambda: HardCloseAgree(
+                app, on_agree=lambda: (app.enable_hard_close(), self.show("about"))), AMBER, "#ffb93a", "#2a1a00")
 
 
 # ----------------------------------------------------------------------------
@@ -5061,7 +5203,7 @@ class TrayIcon:
                  ("update", "Check for updates", lambda: app.updater.check(True)),
                  ("refresh", "Restart Task Master", app.restart),
                  None,
-                 ("power", "Exit Task Master", app.quit, RED)]
+                 ("power", "Exit Task Master", app.request_exit, RED)]
         x, y = app.root.winfo_pointerxy()
         m = PopupMenu(app, items, x - app.S(224), y)
         try:
@@ -5072,6 +5214,213 @@ class TrayIcon:
             pass
 
 
+class PinDialog:
+    """Set, change or remove the PIN. mode: "set" | "change" | "remove"."""
+    def __init__(self, app, mode="set", on_done=None):
+        self.app, self.mode, self.on_done = app, mode, on_done
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 PIN")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        t.resizable(False, False)
+        pad = S(22)
+        titles = {"set": "Set a PIN", "change": "Change your PIN", "remove": "Remove the PIN"}
+        tk.Label(t, text=titles[mode], font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(2)))
+        tk.Label(t, text="Use 4 digits. Your data stays locked until the PIN is typed.",
+                 font=F["small"], fg=SUB, bg=BG, wraplength=S(320), justify="left").pack(anchor="w", padx=pad)
+        self.entries = {}
+        rows = {"set": [("new", "New PIN"), ("confirm", "Repeat PIN")],
+                "change": [("cur", "Current PIN"), ("new", "New PIN"), ("confirm", "Repeat PIN")],
+                "remove": [("cur", "Current PIN")]}[mode]
+        box = tk.Frame(t, bg=BG)
+        box.pack(fill="x", padx=pad, pady=S(12))
+        for key, label in rows:
+            tk.Label(box, text=label, font=F["small"], fg=SUB, bg=BG).pack(anchor="w", pady=(S(6), S(2)))
+            e = tk.Entry(box, show="\u25cf", font=F["semi"], bg=SURF2, fg=TXT, insertbackground=TXT,
+                         relief="flat", justify="center", width=10)
+            e.pack(ipady=S(6))
+            e.configure(validate="key",
+                        validatecommand=(t.register(lambda v: v.isdigit() and len(v) <= 4 or v == ""), "%P"))
+            self.entries[key] = e
+        self.msg = tk.Label(t, text="", font=F["tiny"], fg=RED, bg=BG)
+        self.msg.pack(anchor="w", padx=pad)
+        br = tk.Frame(t, bg=BG)
+        br.pack(fill="x", padx=pad, pady=(S(10), pad))
+        ok = tk.Label(br, text="Save", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8), cursor="hand2")
+        ok.pack(side="right")
+        ok.bind("<Button-1>", lambda e: self.save())
+        pillify(ok, BLUE, "#6a9dff", radius=S(8))
+        no = tk.Label(br, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8), cursor="hand2")
+        no.pack(side="right", padx=S(8))
+        no.bind("<Button-1>", lambda e: t.destroy())
+        pillify(no, SURF2, HOVER, radius=S(8))
+        rows and self.entries[rows[0][0]].focus_set()
+        t.bind("<Return>", lambda e: self.save())
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
+        t.lift(); t.focus_force(); t.grab_set()
+
+    def save(self):
+        app = self.app
+        vals = {k: e.get() for k, e in self.entries.items()}
+        if self.mode in ("change", "remove"):
+            if not pin_verify(vals["cur"], app.cfg.get("pin", "")):
+                self.msg.config(text="Current PIN is wrong"); return
+        if self.mode == "remove":
+            app.set_cfg("pin", "")
+        else:
+            if len(vals.get("new", "")) != 4:
+                self.msg.config(text="PIN must be 4 digits"); return
+            if vals["new"] != vals["confirm"]:
+                self.msg.config(text="The two PINs don't match"); return
+            app.set_cfg("pin", pin_hash(vals["new"]))
+        self.t.grab_release(); self.t.destroy()
+        if self.on_done:
+            self.on_done()
+
+
+class HardCloseAgree:
+    """Shown before Focus lock is turned on. Must be agreed to each time."""
+    def __init__(self, app, on_agree):
+        self.app, self.on_agree = app, on_agree
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 Focus lock")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        t.resizable(False, False)
+        pad = S(22)
+        tk.Label(t, text="Turn on Focus lock?", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(6)))
+        body = ("Focus lock makes Task Master very hard to close, on purpose, so it keeps you on track.\n\n"
+                "While it is on:\n"
+                "\u2022  To close Task Master you must correctly type three separate 20-character codes. One "
+                "mistake adds a 1-minute wait, and there is a 30-second wait between codes.\n"
+                "\u2022  A second helper program, \u201cTask Master Guardian\u201d, runs in the background and "
+                "re-opens Task Master if it is closed any other way \u2013 including from Task Manager, and after "
+                "you restart the PC.\n"
+                "\u2022  The guardian is a normal, openly named program (not hidden or disguised). You can always "
+                "stop everything by uninstalling Task Master, or with the recovery file described in the README.\n\n"
+                "Turning Focus lock back OFF also needs the three-code test.")
+        tk.Message(t, text=body, font=F["small"], fg=SUB, bg=BG, width=S(420), justify="left").pack(
+            anchor="w", padx=pad)
+        br = tk.Frame(t, bg=BG)
+        br.pack(fill="x", padx=pad, pady=(S(16), pad))
+        ok = tk.Label(br, text="I understand \u2013 turn it on", font=F["semi"], bg=AMBER, fg="#2a1a00",
+                      padx=S(18), pady=S(8), cursor="hand2")
+        ok.pack(side="right")
+        ok.bind("<Button-1>", lambda e: self._go())
+        pillify(ok, AMBER, "#ffb93a", radius=S(8))
+        no = tk.Label(br, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8), cursor="hand2")
+        no.pack(side="right", padx=S(8))
+        no.bind("<Button-1>", lambda e: t.destroy())
+        pillify(no, SURF2, HOVER, radius=S(8))
+        t.protocol("WM_DELETE_WINDOW", t.destroy)
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{max(10, (t.winfo_screenheight() - h) // 2 - S(20))}")
+        t.lift(); t.focus_force(); t.grab_set()
+
+    def _go(self):
+        self.t.grab_release(); self.t.destroy()
+        self.on_agree()
+
+
+_HC_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789#$%&@?+*!="
+
+
+class HardCloseChallenge:
+    """To close (or disable Focus lock): type three 20-character codes correctly."""
+    NEED = 3
+
+    def __init__(self, app, on_pass, verb="close Task Master"):
+        self.app, self.on_pass = app, on_pass
+        S = app.S
+        self.ok_count = 0
+        self.code = ""
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 Focus lock")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        t.resizable(False, False)
+        t.attributes("-topmost", True)
+        pad = S(22)
+        tk.Label(t, text="Focus lock", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(2)))
+        self.head = tk.Label(t, text="", font=F["small"], fg=SUB, bg=BG)
+        self.head.pack(anchor="w", padx=pad)
+        self.verb = verb
+        self.mono = tkfont.Font(family="Consolas", size=max(12, S(13)))
+        self.codebox = tk.Label(t, text="", font=self.mono, fg=AMBER, bg=SURF2, padx=S(14), pady=S(10))
+        self.codebox.pack(fill="x", padx=pad, pady=S(10))
+        self.e1 = tk.Entry(t, font=self.mono, bg=SURF2, fg=TXT, insertbackground=TXT, relief="flat", justify="center")
+        self.e1.pack(fill="x", padx=pad, ipady=S(5))
+        tk.Label(t, text="Type the code, then type it again below", font=F["tiny"], fg=SUB, bg=BG).pack(
+            anchor="w", padx=pad, pady=(S(6), 0))
+        self.e2 = tk.Entry(t, font=self.mono, bg=SURF2, fg=TXT, insertbackground=TXT, relief="flat", justify="center")
+        self.e2.pack(fill="x", padx=pad, pady=(S(4), 0), ipady=S(5))
+        self.msg = tk.Label(t, text="", font=F["tiny"], fg=RED, bg=BG)
+        self.msg.pack(anchor="w", padx=pad, pady=(S(6), 0))
+        br = tk.Frame(t, bg=BG)
+        br.pack(fill="x", padx=pad, pady=(S(10), pad))
+        self.submit = tk.Label(br, text="Submit", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8),
+                               cursor="hand2")
+        self.submit.pack(side="right")
+        self.submit.bind("<Button-1>", lambda e: self.check())
+        pillify(self.submit, BLUE, "#6a9dff", radius=S(8))
+        giveup = tk.Label(br, text="Keep it open", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8),
+                          cursor="hand2")
+        giveup.pack(side="right", padx=S(8))
+        giveup.bind("<Button-1>", lambda e: t.destroy())
+        pillify(giveup, SURF2, HOVER, radius=S(8))
+        t.protocol("WM_DELETE_WINDOW", t.destroy)
+        self.e2.bind("<Return>", lambda e: self.check())
+        t.update_idletasks()
+        w = max(S(420), t.winfo_reqwidth())
+        t.geometry(f"{w}x{t.winfo_reqheight()}+{(t.winfo_screenwidth() - w) // 2}+"
+                   f"{max(10, (t.winfo_screenheight() - t.winfo_reqheight()) // 2 - S(20))}")
+        t.lift(); t.focus_force(); t.grab_set()
+        self.new_round()
+
+    def new_round(self):
+        self.code = "".join(secrets.choice(_HC_ALPHABET) for _ in range(20))
+        self.codebox.config(text=self.code)
+        self.head.config(text=f"To {self.verb}, type this code correctly \u2014 "
+                              f"{self.ok_count}/{self.NEED} done")
+        for e in (self.e1, self.e2):
+            e.config(state="normal"); e.delete(0, "end")
+        self.e1.focus_set()
+        self.submit.config(text="Submit")
+
+    def _wait(self, secs, note):
+        for e in (self.e1, self.e2):
+            e.delete(0, "end"); e.config(state="disabled")
+        self.codebox.config(text="\u2022" * 20)
+
+        def tick(n):
+            if not self.t.winfo_exists():
+                return
+            if n <= 0:
+                self.msg.config(text=""); self.new_round(); return
+            self.msg.config(text=f"{note} \u2014 wait {n}s", fg=SUB if note.startswith("Code") else RED)
+            self.submit.config(text=f"{n}s")
+            self.t.after(1000, lambda: tick(n - 1))
+        tick(secs)
+
+    def check(self):
+        if self.e1["state"] == "disabled":
+            return
+        a, b = self.e1.get(), self.e2.get()
+        if a == self.code and b == self.code:
+            self.ok_count += 1
+            if self.ok_count >= self.NEED:
+                self.t.grab_release(); self.t.destroy(); self.on_pass(); return
+            self._wait(30, "Code accepted")
+        else:
+            self.msg.config(text="Didn't match. A new code will appear.", fg=RED)
+            self._wait(60, "Wrong")
+
+
 # ----------------------------------------------------------------------------
 # Main widget
 # ----------------------------------------------------------------------------
@@ -5079,6 +5428,11 @@ class App:
     def __init__(self):
         self.cfg = load_cfg()
         self.store = Store()
+        self.locked = False
+        self.lock_frame = None
+        self._pin_buf = ""
+        self._quitting = False
+        self.last_active = time.time()
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
@@ -5121,6 +5475,8 @@ class App:
                                        on_enter=lambda e: self.on_hover(e, True))
             except tk.TclError:
                 log(traceback.format_exc())
+        if self.cfg.get("pin"):
+            self.lock(startup=True)                # cover data until the PIN is entered
         if not start_hidden:
             self.root.deiconify()
         self.root.update_idletasks()
@@ -5141,7 +5497,19 @@ class App:
         if self.cfg.get("auto_update", True):
             self.root.after(90000 if "--startup" in sys.argv else 30000, lambda: self.updater.check(False))
         set_low_priority()
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
+        self.root.bind_all("<Button>", self._touch, add="+")
+        self.root.bind_all("<Key>", self._touch, add="+")
+        self.root.bind_all("<Key>", self.lock_key, add="+")
+        if self.cfg.get("hard_close") and IS_WIN:
+            for f in (GUARD_OFF, GUARD_PANIC):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            set_guardian_startup(True)
+            if not mutex_alive(GUARD_MUTEX):
+                spawn_guardian()
         try:
             self.root.protocol("WM_SAVE_YOURSELF", self.quit)
         except tk.TclError:
@@ -5948,8 +6316,9 @@ class App:
         if getattr(self, "tray", None) and self.tray.ok:
             items.append(("hide", "Hide to tray", self.toggle_visible))
         items += [("update", "Check for updates", lambda: self.updater.check(True)),
-                  ("refresh", "Restart", self.restart),
-                  ("power", "Exit Task Master", self.quit, RED)]
+                  ("refresh", "Restart", self.restart)]
+        if self.cfg.get("menu_exit", True):
+            items.append(("power", "Exit Task Master", self.request_exit, RED))
         b = self.btn_more
         x, y = b.winfo_rootx() + b.winfo_width() - self.S(224), b.winfo_rooty() + b.winfo_height() + self.S(4)
         if not self.btn_more.winfo_ismapped() or abs(self.root.winfo_pointerx() - b.winfo_rootx()) > self.S(60):
@@ -5957,6 +6326,27 @@ class App:
         PopupMenu(self, items, x, y)
 
     # ---------- settings actions ----------
+    def enable_hard_close(self):
+        self.set_cfg("hard_close", True)
+        if IS_WIN:
+            for f in (GUARD_OFF, GUARD_PANIC):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            set_guardian_startup(True)
+            if not mutex_alive(GUARD_MUTEX):
+                spawn_guardian()
+
+    def disable_hard_close(self):
+        self.set_cfg("hard_close", False)
+        if IS_WIN:
+            set_guardian_startup(False)
+            try:
+                open(GUARD_OFF, "w").close()
+            except OSError:
+                pass
+
     def set_cfg(self, k, v):
         self.cfg[k] = v
         save_cfg(self.cfg)
@@ -6236,6 +6626,13 @@ class App:
                 self.tray.update_tip()
             if self.ticks % 5 == 0 and self.cfg.get("pin_mode") in ("desktop", "bottom"):
                 self.push_bottom()          # safety net (does nothing unless the position is wrong)
+            if not self.locked and self.cfg.get("pin") and self.cfg.get("lock_idle") \
+                    and time.time() - self.last_active > 60:
+                self.lock()
+            if self.cfg.get("hard_close") and IS_WIN and not self._quitting \
+                    and self.ticks % 3 == 0 and not os.path.exists(GUARD_PANIC) \
+                    and not mutex_alive(GUARD_MUTEX):
+                spawn_guardian()
             self.notifier.pump()
             self.gsync.tick()
             self.updater.tick()
@@ -6262,7 +6659,128 @@ class App:
         except Exception:
             log(traceback.format_exc())
 
-    def quit(self):
+    def _touch(self, e=None):
+        if not self.locked:
+            self.last_active = time.time()
+
+    # ---------- PIN lock ----------
+    def lock(self, startup=False):
+        if self.locked or not self.cfg.get("pin"):
+            return
+        self.locked = True
+        self._pin_buf = ""
+        if not startup:                                   # hide any open windows with data on them
+            for w in list(self.root.winfo_children()):
+                if isinstance(w, tk.Toplevel):
+                    try:
+                        w.destroy()
+                    except tk.TclError:
+                        pass
+            self.settings_win = None
+            self.cal_wins = []
+        self._build_lock()
+
+    def _build_lock(self):
+        S = self.S
+        if self.lock_frame:
+            try:
+                self.lock_frame.destroy()
+            except tk.TclError:
+                pass
+        f = self.lock_frame = tk.Frame(self.root, bg=BG)
+        f.place(x=0, y=0, relwidth=1, relheight=1)
+        f.lift()
+        box = tk.Frame(f, bg=BG)
+        box.place(relx=0.5, rely=0.5, anchor="center")
+        lg = self.logo_img(44)
+        if lg:
+            self._lock_logo = lg
+            tk.Label(box, image=lg, bg=BG).pack(pady=(0, S(8)))
+        tk.Label(box, text="Enter your PIN", font=F["semi"], fg=TXT, bg=BG).pack()
+        dots = tk.Frame(box, bg=BG)
+        dots.pack(pady=S(14))
+        self._dots = []
+        for i in range(4):
+            d = tk.Canvas(dots, width=S(18), height=S(18), bg=BG, highlightthickness=0)
+            d.pack(side="left", padx=S(6))
+            self._dots.append(d)
+        self._paint_dots()
+        self._lock_msg = tk.Label(box, text="", font=F["tiny"], fg=RED, bg=BG)
+        self._lock_msg.pack()
+        pad = tk.Frame(box, bg=BG)
+        pad.pack(pady=(S(8), 0))
+        keys = [("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("", "0", "⌫")]
+        for r, row in enumerate(keys):
+            for c, ch in enumerate(row):
+                if not ch:
+                    continue
+                b = tk.Label(pad, text=ch, font=F["semi"], bg=SURF2, fg=TXT, width=3, pady=S(8),
+                             cursor="hand2")
+                b.grid(row=r, column=c, padx=S(5), pady=S(5), ipadx=S(4))
+                pillify(b, SURF2, HOVER, radius=S(10))
+                b.bind("<Button-1>", lambda e, ch=ch: self._pin_key(ch))
+
+    def _paint_dots(self):
+        S = self.S
+        for i, d in enumerate(self._dots):
+            d.delete("all")
+            on = i < len(self._pin_buf)
+            d.create_image(0, 0, anchor="nw",
+                           image=aa_shape(S(18), S(18), S(9), BLUE if on else SURF2, BG))
+
+    def _pin_key(self, ch):
+        if ch == "⌫":
+            self._pin_buf = self._pin_buf[:-1]
+        elif ch.isdigit() and len(self._pin_buf) < 4:
+            self._pin_buf += ch
+        self._paint_dots()
+        if len(self._pin_buf) == 4:
+            self.root.after(80, self._check_pin)
+
+    def _check_pin(self):
+        if pin_verify(self._pin_buf, self.cfg.get("pin", "")):
+            self.unlock()
+        else:
+            self._pin_buf = ""
+            self._paint_dots()
+            if getattr(self, "_lock_msg", None):
+                self._lock_msg.config(text="Wrong PIN")
+
+    def unlock(self):
+        self.locked = False
+        self.last_active = time.time()
+        if self.lock_frame:
+            try:
+                self.lock_frame.destroy()
+            except tk.TclError:
+                pass
+            self.lock_frame = None
+
+    def lock_key(self, e):
+        if not self.locked:
+            return
+        if e.keysym == "BackSpace":
+            self._pin_key("⌫")
+        elif e.char and e.char.isdigit():
+            self._pin_key(e.char)
+
+    # ---------- exit (Focus lock aware) ----------
+    def request_exit(self):
+        """Exit, but if Focus lock is on make it deliberately hard."""
+        if self.cfg.get("hard_close") and IS_WIN:
+            HardCloseChallenge(self, on_pass=lambda: self.quit(authorized_off=True))
+        else:
+            self.quit()
+
+    def quit(self, authorized_off=False):
+        self._quitting = True
+        if self.cfg.get("hard_close") and IS_WIN:
+            try:
+                if authorized_off:
+                    open(GUARD_OFF, "w").close()      # tell the guardian this exit is on purpose
+                    set_guardian_startup(False)
+            except OSError:
+                pass
         try:
             if getattr(self, "tray", None):
                 self.tray.remove()
@@ -6337,6 +6855,9 @@ def take_over_old_instance():
 
 
 def main():
+    if "--guardian" in sys.argv:
+        run_guardian()
+        return
     if IS_WIN:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
