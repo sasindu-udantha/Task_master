@@ -3,6 +3,8 @@
 - Graphics mode: dragging a glass window no longer glitches. While it moves it uses plain tinted
   glass (no blur, so no lag or flicker), and switches back to the frosted blur once when you let go.
 - Window moves are bundled to at most one per frame, so dragging stays smooth and light on the PC.
+- Fixed: in Graphics mode Task Master could close by itself when you switched windows (the
+  "which window is active" signal from Windows touched the UI at an unsafe moment).
 
 ## 2.1.1
 

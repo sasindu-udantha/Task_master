@@ -1306,6 +1306,7 @@ class GlassBack:
         self.light = False
         self.dx = self.dy = 0
         self._to = None
+        self._hw = (None, None)
         t.bind("<ButtonPress-1>", on_press or self.press)
         t.bind("<B1-Motion>", on_drag or self.drag)
         t.bind("<ButtonRelease-1>", on_release or self.release)
@@ -1321,11 +1322,17 @@ class GlassBack:
         self.show()
 
     def hwnds(self):
-        try:
-            return (user32.GetParent(self.win.winfo_id()) or self.win.winfo_id(),
-                    user32.GetParent(self.t.winfo_id()) or self.t.winfo_id())
-        except tk.TclError:
-            return None, None
+        """Window handles, cached. z() is also called from the Windows foreground hook, where any
+        Tk call would re-enter Tk and crash/close the app, so the hook only ever uses the cache."""
+        return self._hw
+
+    def _cache(self):
+        if IS_WIN and self._hw == (None, None):
+            try:
+                self._hw = (user32.GetParent(self.win.winfo_id()) or self.win.winfo_id(),
+                            user32.GetParent(self.t.winfo_id()) or self.t.winfo_id())
+            except tk.TclError:
+                pass
 
     def show(self):
         try:
@@ -1333,11 +1340,14 @@ class GlassBack:
                 return
             self.place()
             self.t.deiconify()
+            self.t.update_idletasks()
+            self._cache()
             self.t.after(30, self.z)
         except tk.TclError:
             pass
 
     def close(self):
+        self._hw = (None, None)
         try:
             self.t.destroy()
         except tk.TclError:
