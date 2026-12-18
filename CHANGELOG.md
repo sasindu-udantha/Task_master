@@ -1,3 +1,9 @@
+## Task Master 2.0.1
+
+- **Tray icon** in the notification area: click to hide/show the widget; right-click for Calendar, Settings, Check for updates, Restart and Exit
+- Hover the tray icon to see today's screen time
+- Widget menu: Hide to tray, Check for updates, Restart
+
 ## Task Master 2.0.0
 
 - Now called **Task Master**, with its own installer (no admin rights needed)

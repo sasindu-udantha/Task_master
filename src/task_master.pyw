@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -4226,6 +4226,152 @@ class UpdateDialog:
 
 
 # ----------------------------------------------------------------------------
+# Notification-area (tray) icon: show / hide, calendar, settings, updates, restart, exit.
+# Native Win32 (ctypes) - no extra library, no polling: Windows calls us when it is clicked.
+# ----------------------------------------------------------------------------
+class TrayIcon:
+    WM_TRAY = 0x8000 + 1
+
+    def __init__(self, app):
+        self.app = app
+        self.ok = False
+        if not IS_WIN:
+            return
+        try:
+            self._setup()
+            self.ok = True
+        except Exception:
+            log("tray: " + traceback.format_exc())
+
+    def _setup(self):
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", self.WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                        ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                        ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                        ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                        ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wt.HICON)]
+        self.NID = NOTIFYICONDATAW
+        u = user32
+        u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u.CreateWindowExW.restype = wt.HWND
+        u.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.LoadImageW.restype = wt.HANDLE
+        u.CreatePopupMenu.restype = wt.HMENU
+        u.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+        u.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND,
+                                     wt.LPVOID]
+        u.DestroyMenu.argtypes = [wt.HMENU]
+        u.SetForegroundWindow.argtypes = [wt.HWND]
+        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        u.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+        u.DestroyWindow.argtypes = [wt.HWND]
+        self.shell = ctypes.WinDLL("shell32")
+        self.shell.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.c_void_p]
+        kernel32.GetModuleHandleW.restype = wt.HMODULE
+        hinst = kernel32.GetModuleHandleW(None)
+        self._proc = self.WNDPROC(self._wndproc)          # keep a reference (called by Windows)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = "TaskMasterTrayWindow"
+        u.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = u.CreateWindowExW(0, "TaskMasterTrayWindow", "Task Master tray", 0, 0, 0, 0, 0,
+                                      None, None, hinst, None)
+        self.msg_taskbar = u.RegisterWindowMessageW("TaskbarCreated")
+        sz = u.GetSystemMetrics(49)                          # SM_CXSMICON
+        self.hicon = u.LoadImageW(None, asset("icon.ico"), 1, sz, sz, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+        self._add()
+
+    def _nid(self, flags):
+        n = self.NID()
+        n.cbSize = ctypes.sizeof(self.NID)
+        n.hWnd = self.hwnd
+        n.uID = 1
+        n.uFlags = flags
+        n.uCallbackMessage = self.WM_TRAY
+        n.hIcon = self.hicon
+        n.szTip = self.tip()[:127]
+        return n
+
+    def tip(self):
+        try:
+            return f"{APP_NAME} \u2014 {fmt_dur(self.app.active_today())} screen time today"
+        except Exception:
+            return APP_NAME
+
+    def _add(self):
+        n = self._nid(0x1 | 0x2 | 0x4)                       # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self.shell.Shell_NotifyIconW(0, ctypes.byref(n))     # NIM_ADD
+
+    def update_tip(self):
+        if self.ok:
+            n = self._nid(0x4)
+            self.shell.Shell_NotifyIconW(1, ctypes.byref(n))  # NIM_MODIFY
+
+    def remove(self):
+        if self.ok:
+            try:
+                n = self._nid(0)
+                self.shell.Shell_NotifyIconW(2, ctypes.byref(n))  # NIM_DELETE
+                user32.DestroyWindow(self.hwnd)
+            except Exception:
+                pass
+            self.ok = False
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            if msg == self.WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev == 0x0202:                             # left click: show / hide
+                    self.app.root.after(0, self.app.toggle_visible)
+                elif ev in (0x0205, 0x007B):                 # right click: menu
+                    self._menu()
+                return 0
+            if msg == self.msg_taskbar:                      # Explorer restarted: put the icon back
+                self._add()
+                return 0
+        except Exception:
+            log("tray proc: " + traceback.format_exc())
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _menu(self):
+        u = user32
+        app = self.app
+        m = u.CreatePopupMenu()
+        items = [(1, "Hide widget" if app.visible else "Show widget"), (2, "Calendar"), (3, "Settings"), None,
+                 (4, "Check for updates"), (5, "Restart Task Master"), None, (6, "Exit Task Master")]
+        for it in items:
+            if it is None:
+                u.AppendMenuW(m, 0x800, 0, None)              # MF_SEPARATOR
+            else:
+                u.AppendMenuW(m, 0, it[0], it[1])
+        pt = wt.POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        u.SetForegroundWindow(self.hwnd)                     # so the menu closes when you click elsewhere
+        cmd = u.TrackPopupMenu(m, 0x0100 | 0x0020 | 0x0008, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD|BOTTOM|RIGHT
+        u.PostMessageW(self.hwnd, 0, 0, 0)
+        u.DestroyMenu(m)
+        acts = {1: app.toggle_visible, 2: app.open_calendar, 3: app.open_settings,
+                4: lambda: app.updater.check(True), 5: app.restart, 6: app.quit}
+        if cmd in acts:
+            app.root.after(0, acts[cmd])
+
+
+# ----------------------------------------------------------------------------
 # Main widget
 # ----------------------------------------------------------------------------
 class App:
@@ -4272,6 +4418,8 @@ class App:
         self.gsync = GoogleSync(self)
         self.updater = Updater(self)
         self.update_avatar()
+        self.visible = True
+        self.tray = TrayIcon(self)
         if self.cfg.get("auto_update", True):
             self.root.after(90000 if "--startup" in sys.argv else 30000, lambda: self.updater.check(False))
         set_low_priority()
@@ -4917,6 +5065,33 @@ class App:
         except Exception:
             return None
 
+    def toggle_visible(self):
+        """Hide the widget to the tray, or bring it back."""
+        if self.visible:
+            self.root.withdraw()
+            self.visible = False
+        else:
+            self.root.deiconify()
+            self.visible = True
+            self.root.after(150, lambda: (round_corners(self.root), self.apply_pin()))
+            if self.cfg.get("pin_mode") != "top":
+                self.root.after(200, self.push_bottom)
+
+    def restart(self):
+        """Start a fresh copy of Task Master, then close this one."""
+        try:
+            global _mutex
+            if IS_WIN and _mutex:
+                kernel32.CloseHandle(_mutex)
+                _mutex = None
+            args = [SCRIPT] if FROZEN else [pythonw_exe(), SCRIPT]
+            subprocess.Popen(args, close_fds=True, cwd=APP_DIR,
+                             creationflags=(0x00000008 | 0x00000200) if IS_WIN else 0)
+        except Exception:
+            log(traceback.format_exc())
+            return
+        self.root.after(300, self.quit)
+
     def update_avatar(self):
         g = getattr(self, "gsync", None)
         if g is not None and g.signed_in:
@@ -4968,6 +5143,10 @@ class App:
         m.add_command(label="  Settings", command=self.open_settings)
         m.add_command(label="  Open data folder", command=self.open_folder)
         m.add_separator()
+        if getattr(self, "tray", None) and self.tray.ok:
+            m.add_command(label="  Hide to tray", command=self.toggle_visible)
+        m.add_command(label="  Check for updates", command=lambda: self.updater.check(True))
+        m.add_command(label="  Restart", command=self.restart)
         m.add_command(label="  Exit Task Master", command=self.quit)
         self.popup(m)
 
@@ -5175,7 +5354,9 @@ class App:
             if self.ticks % 60 == 0:
                 self.save_json()
             if self.ticks % 30 == 0 and not self.tracker.fullscreen:
-                self.refresh_view()
+                if self.visible:
+                    self.refresh_view()
+                self.tray.update_tip()
             if self.ticks % 5 == 0 and self.cfg.get("pin_mode") in ("desktop", "bottom"):
                 self.push_bottom()          # safety net (does nothing unless the position is wrong)
             self.notifier.pump()
@@ -5205,6 +5386,11 @@ class App:
             log(traceback.format_exc())
 
     def quit(self):
+        try:
+            if getattr(self, "tray", None):
+                self.tray.remove()
+        except Exception:
+            pass
         try:
             self.tracker.close_all()
             self.tracker.flush()
