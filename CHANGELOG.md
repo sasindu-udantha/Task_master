@@ -1,3 +1,7 @@
+## Task Master 2.0.4
+
+- New setting **Start minimized** (Settings → Updates & system): when Windows starts Task Master, it waits in the tray instead of showing the widget. Click the tray icon to show it.
+
 ## Task Master 2.0.3
 
 - The widget now shows **only today's tasks**

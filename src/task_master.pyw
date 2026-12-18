@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -409,6 +409,7 @@ DEFAULT_CFG = {
     "startup": False,            # opt-in, asked on first start
     "policy_accepted": 0,        # version of the privacy notice the user accepted
     "auto_update": True,
+    "start_minimized": False,
     "skip_version": "",
     "hide_capture": False,       # hide every Task Master window from screen recorders / screenshots
     "toast_pos": "br",           # tl tc tr bl bc br
@@ -3597,6 +3598,8 @@ class SettingsWin:
         k = self.card()
         self.toggle(k, "Start with Windows", "startup", "Open Task Master when you sign in to Windows",
                     set_startup, first=True)
+        self.toggle(k, "Start minimized", "start_minimized",
+                    "When Windows starts it, Task Master waits in the tray (click the tray icon to show it)")
         r = self.row(k, "Restart Task Master")
         self.button(r, "Restart", app.restart)
 
@@ -4779,7 +4782,10 @@ class App:
         except Exception:
             log(traceback.format_exc())
         self.build()
-        self.root.deiconify()
+        # started by Windows with "Start minimized" on: stay in the tray until clicked
+        start_hidden = IS_WIN and "--startup" in sys.argv and self.cfg.get("start_minimized", False)
+        if not start_hidden:
+            self.root.deiconify()
         self.root.update_idletasks()
         round_corners(self.root)
         self.root.after(300, self.apply_pin)
@@ -4790,8 +4796,11 @@ class App:
         self.gsync = GoogleSync(self)
         self.updater = Updater(self)
         self.update_avatar()
-        self.visible = True
+        self.visible = not start_hidden
         self.tray = TrayIcon(self)
+        if start_hidden and not self.tray.ok:            # no tray icon -> never leave it invisible
+            self.root.deiconify()
+            self.visible = True
         if self.cfg.get("auto_update", True):
             self.root.after(90000 if "--startup" in sys.argv else 30000, lambda: self.updater.check(False))
         set_low_priority()
