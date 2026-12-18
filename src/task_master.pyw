@@ -1172,6 +1172,26 @@ def graphics_enabled():
     return False
 
 
+def wallpaper_average():
+    """The overall colour of the desktop wallpaper (only used as a faint tint in the glass)."""
+    paths = []
+    if IS_WIN:
+        buf = ctypes.create_unicode_buffer(520)
+        if user32.SystemParametersInfoW(0x0073, 520, buf, 0) and buf.value:
+            paths.append(buf.value)
+        paths.append(os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Themes\TranscodedWallpaper"))
+    for pth in paths:
+        try:
+            from PIL import Image
+            im = Image.open(pth).convert("RGB")
+            im.thumbnail((32, 32))
+            px = list(im.getdata())
+            return _hex([sum(p[i] for p in px) / len(px) for i in range(3)])
+        except Exception:
+            continue
+    return None
+
+
 def wallpaper_accent():
     """The most colourful tone of the desktop wallpaper (e.g. pink for a pink sunset)."""
     import colorsys
@@ -1218,21 +1238,27 @@ try:
     GRAPHICS = IS_WIN and graphics_enabled()
 except Exception:
     GRAPHICS = False
+GLASS_EDGE = None
+SIDE = "#0f1115"                               # settings sidebar
 if GRAPHICS:
-    _acc = wallpaper_accent() or "#7c6cff"
-    KEY = "#0a0c11"                 # painted see-through -> the blurred wallpaper shows there
+    # "Liquid glass": every background is see-through, so the frosted (blurred) desktop shows behind
+    # the whole UI. The wallpaper's own colour is blended into the glass just a little.
+    _avg = wallpaper_average() or "#30323a"
+    KEY = "#0a0c11"
     BG = KEY
-    SURF = _mix("#191c23", _acc, 0.10)
-    SURF2 = _mix("#22262f", _acc, 0.16)
-    HOVER = _mix("#2a2f3a", _acc, 0.24)
-    BORDER = _mix("#2c313a", _acc, 0.25)
-    SUB = _mix(SUB, _acc, 0.18)
-    BLUE = _acc
-    GLASS_TINT = _mix("#101218", _acc, 0.22)
+    SURF = KEY
+    SURF2 = _mix("#2b2f38", _avg, 0.12)        # buttons / chips stay solid so they read as controls
+    HOVER = _mix("#3a3f4b", _avg, 0.12)
+    BORDER = "#4a505c"
+    GLASS_EDGE = "#565d6b"                     # thin light edge around glass panels
+    GLASS_TINT = _mix("#14161c", _avg, 0.28)
+    SIDE = KEY
+    SUB = "#b9c0cc"                            # lighter secondary text: readable on glass
+    DIM = "#8f98a8"
 PALETTE = [BLUE, PURPLE, GREEN, AMBER, "#ec4899", "#14b8a6", "#f97316"]
 
 
-def set_acrylic(win, tint, alpha=0xB4):
+def set_acrylic(win, tint, alpha=0x8C):
     """Windows 10/11 acrylic blur behind a window (only used in Graphics mode)."""
     if not IS_WIN:
         return False
@@ -3438,27 +3464,27 @@ class SettingsWin:
         app.settings_win = self
         top.protocol("WM_DELETE_WINDOW", self.close)
 
-        side = tk.Frame(top, bg="#0f1115", width=S(200))
+        side = tk.Frame(top, bg=SIDE, width=S(200))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        hd = tk.Frame(side, bg="#0f1115")
+        hd = tk.Frame(side, bg=SIDE)
         hd.pack(fill="x", padx=S(16), pady=(S(18), S(16)))
         self.logo = app.logo_img(28)
         if self.logo:
-            tk.Label(hd, image=self.logo, bg="#0f1115").pack(side="left", padx=(0, S(8)))
-        tk.Label(hd, text="Settings", font=F["h1"], fg=TXT, bg="#0f1115").pack(side="left")
+            tk.Label(hd, image=self.logo, bg=SIDE).pack(side="left", padx=(0, S(8)))
+        tk.Label(hd, text="Settings", font=F["h1"], fg=TXT, bg=SIDE).pack(side="left")
         self.navs = {}
         for key, icon, label in self.PAGES:
-            c = tk.Canvas(side, width=S(176), height=S(38), bg="#0f1115", highlightthickness=0, cursor="hand2")
+            c = tk.Canvas(side, width=S(176), height=S(38), bg=SIDE, highlightthickness=0, cursor="hand2")
             c.pack(padx=S(12), pady=S(1))
-            c._bg = c.create_image(0, 0, anchor="nw", image=aa_shape(S(176), S(38), S(9), "#0f1115", "#0f1115"))
+            c._bg = c.create_image(0, 0, anchor="nw", image=aa_shape(S(176), S(38), S(9), SIDE, SIDE))
             c._ic = c.create_text(S(18), S(19), text=G(icon), font=F["icon_s"], fill=SUB)
             c._tx = c.create_text(S(40), S(19), text=label, anchor="w", font=F["body"], fill=SUB)
             c.bind("<Button-1>", lambda e, k=key: self.show(k))
             c.bind("<Enter>", lambda e, k=key: self._hover(k, True))
             c.bind("<Leave>", lambda e, k=key: self._hover(k, False))
             self.navs[key] = c
-        tk.Label(side, text=f"{APP_NAME} {APP_VERSION}", font=F["tiny"], fg=DIM, bg="#0f1115").pack(
+        tk.Label(side, text=f"{APP_NAME} {APP_VERSION}", font=F["tiny"], fg=DIM, bg=SIDE).pack(
             side="bottom", anchor="w", padx=S(18), pady=S(14))
 
         self.body = ScrollArea(top, BG, step=S(24))
@@ -3472,8 +3498,8 @@ class SettingsWin:
     def _paint_nav(self, key, state):
         S = self.app.S
         c = self.navs[key]
-        fill = {"on": SURF2, "hot": "#171a20", "off": "#0f1115"}[state]
-        c.itemconfig(c._bg, image=aa_shape(S(176), S(38), S(9), fill, "#0f1115"))
+        fill = {"on": SURF2, "hot": "#171a20", "off": SIDE}[state]
+        c.itemconfig(c._bg, image=aa_shape(S(176), S(38), S(9), fill, SIDE))
         c.itemconfig(c._tx, fill=TXT if state == "on" else SUB)
         c.itemconfig(c._ic, fill=BLUE if state == "on" else SUB)
 
@@ -3509,6 +3535,8 @@ class SettingsWin:
     def card(self):
         S = self.app.S
         f = tk.Frame(self.inner, bg=SURF)
+        if GLASS_EDGE:
+            f.config(highlightthickness=1, highlightbackground=GLASS_EDGE, highlightcolor=GLASS_EDGE)
         f.pack(fill="x", padx=S(24), pady=(S(10), 0))
         return f
 
@@ -3635,8 +3663,9 @@ class SettingsWin:
         app, S, c = self.app, self.app.S, self.app.cfg
         self.title("Appearance")
         k = self.card()
-        r = self.row(k, "Graphics mode", "Glass (blurred) background and colours from your wallpaper. Uses a little "
-                     "GPU. Off = full performance mode. Task Master restarts to apply.", first=True)
+        r = self.row(k, "Graphics mode", "Liquid-glass look: the whole app is frosted glass over your desktop, with a "
+                     "hint of your wallpaper's colour. Uses a little GPU. Off = full performance mode. "
+                     "Task Master restarts to apply.", first=True)
         Toggle(r, app, GRAPHICS, lambda v: (app.set_cfg("graphics", v), app.root.after(400, app.restart)),
                SURF).pack()
         k = self.card()
@@ -3799,7 +3828,7 @@ class WelcomeDialog:
         opt("Start Task Master when Windows starts", False, lambda v: setattr(self, "startup", v))
         opt("Check for updates automatically", True, lambda v: setattr(self, "autoupd", v))
         self.graphics = GRAPHICS
-        opt("Graphics mode (glass look + wallpaper colours, uses a little GPU)", GRAPHICS,
+        opt("Graphics mode (liquid-glass look, uses a little GPU)", GRAPHICS,
             lambda v: setattr(self, "graphics", v))
         br = tk.Frame(t, bg=BG)
         br.pack(fill="x", padx=pad, pady=(S(16), pad))
@@ -4947,6 +4976,8 @@ class App:
         self.root.bind_class("Toplevel", "<Map>",
                              lambda e: e.widget is e.widget.winfo_toplevel() and
                              set_capture_hidden(e.widget, self.cfg.get("hide_capture")), add="+")
+        if GRAPHICS:
+            self.root.bind_class("Toplevel", "<Map>", self._glassify, add="+")
         self.root.after(500, self.apply_capture)
 
     def S(self, v):
@@ -5045,9 +5076,11 @@ class App:
         add = tk.Label(f, text="+   Add task", font=F["semi"], bg=SURF, fg=TXT, pady=S(9), cursor="hand2")
         add.pack(fill="x", padx=S(6), pady=(0, S(6)))
         add.bind("<Button-1>", lambda e: self.open_add())
-        pillify(add, SURF, HOVER, radius=S(10), stretch=True)
+        pillify(add, SURF2 if GRAPHICS else SURF, HOVER, radius=S(10), stretch=True)
         # screen time summary card (click -> full Screen time view)
         card = self.t_card = tk.Frame(f, bg=SURF, cursor="hand2")
+        if GLASS_EDGE:
+            card.config(highlightthickness=1, highlightbackground=GLASS_EDGE, highlightcolor=GLASS_EDGE)
         if self.cfg.get("show_screen_card", True):
             card.pack(fill="x", padx=S(6), pady=(0, S(6)))
         left = tk.Frame(card, bg=SURF)
@@ -5218,6 +5251,8 @@ class App:
         else:
             color, chip = SUB, (f"in {fmt_left(st - now)}" if st - now < 12 * 3600 else "")
         row = tk.Frame(parent, bg=bg, cursor="hand2")
+        if GLASS_EDGE and bg == KEY:
+            row.config(highlightthickness=1, highlightbackground=GLASS_EDGE, highlightcolor=GLASS_EDGE)
         row.pack(fill="x", padx=S(4), pady=S(3))
         live = (not done) and st <= now <= en and not t.get("all_day")
         tk.Frame(row, bg=RED if bucket else (BLUE if live else bg), width=S(3)).pack(side="left", fill="y")
@@ -5632,6 +5667,20 @@ class App:
             self.h_avatar.pack_forget()
             if g is not None and not self.h_signin.winfo_ismapped():
                 self.h_signin.pack(side="right", padx=(0, self.S(6)))
+
+    def _glassify(self, e):
+        """Graphics mode: give a newly opened window the same frosted glass (once)."""
+        w = e.widget
+        if w is not w.winfo_toplevel() or getattr(w, "_glass", False):
+            return
+        try:
+            if str(w.cget("bg")) != KEY:
+                return                       # pop-ups with their own solid colour stay solid
+            w._glass = True
+            w.attributes("-transparentcolor", KEY)
+            w.after(60, lambda: set_acrylic(w, GLASS_TINT))
+        except tk.TclError:
+            pass
 
     def show_card(self, on):
         if on and not self.t_card.winfo_ismapped():

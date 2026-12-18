@@ -1,7 +1,8 @@
 ## Task Master 2.1.0
 
 - **Graphics mode** (Settings → Appearance, also asked in the installer and on first start; off by default):
-  glass background that shows your wallpaper blurred (Windows acrylic), and colours picked from your wallpaper
+  a liquid-glass look – the whole app (widget, settings, calendar, dialogs) is frosted glass over your desktop,
+  with only a hint of your wallpaper's colour blended in
 - Off = **full performance mode** with the flat dark look and no GPU use
 - **Add task** button is now above the screen-time card
 - New setting to **hide the screen-time card**

@@ -46,7 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "graphics"; Description: "Graphics mode: glass look with colours from your wallpaper (uses a little GPU). Leave off for full performance."; GroupDescription: "Look:"; Flags: unchecked
+Name: "graphics"; Description: "Graphics mode: liquid-glass look (frosted glass over your desktop, uses a little GPU). Leave off for full performance."; GroupDescription: "Look:"; Flags: unchecked
 
 [Files]
 Source: "..\dist\TaskMaster\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
