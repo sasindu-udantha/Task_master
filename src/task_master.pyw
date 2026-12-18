@@ -1142,11 +1142,13 @@ ICON_FONT = None
 GLYPH = {"add": "\uE710", "cal": "\uE787", "clock": "\uE916", "list": "\uE8FD", "more": "\uE712",
          "settings": "\uE713", "delete": "\uE74D", "check": "\uE73E", "left": "\uE76B",
          "right": "\uE76C", "close": "\uE8BB", "ring": "\uEA8F", "play": "\uE768", "edit": "\uE70F",
-         "repeat": "\uE8EE"}
+         "repeat": "\uE8EE", "folder": "\uE838", "refresh": "\uE72C", "power": "\uE7E8", "hide": "\uE921",
+         "update": "\uE896", "user": "\uE77B"}
 FALLBACK = {"add": "+", "cal": "\u25a6", "clock": "\u25f7", "list": "\u2261", "more": "\u22ef",
             "settings": "\u2699", "delete": "\u2715", "check": "\u2713", "left": "\u2039",
             "right": "\u203a", "close": "\u2715", "ring": "\u25cf", "play": "\u25b6", "edit": "\u270e",
-            "repeat": "\u21bb"}
+            "repeat": "\u21bb", "folder": "\u25a4", "refresh": "\u21bb", "power": "\u23fb", "hide": "\u2013",
+            "update": "\u2193", "user": "\u263a"}
 
 
 def G(name):
@@ -3168,231 +3170,430 @@ def export_day_json(app, day):
 
 
 # ----------------------------------------------------------------------------
-# Settings window
+# Smooth slider (replaces tk.Scale)
+# ----------------------------------------------------------------------------
+class Slider(tk.Canvas):
+    def __init__(self, parent, app, lo, hi, val, command, res=1, width=None, bg=SURF):
+        S = app.S
+        self.app, self.lo, self.hi, self.res, self.cmd = app, lo, hi, res, command
+        self.w = width or S(240)
+        self.h = S(22)
+        super().__init__(parent, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2")
+        self.bgc = bg
+        self.val = val
+        self.knob = S(16)
+        self.draw()
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", lambda e: self.cmd(self.val))
+        for k, d in (("<Left>", -1), ("<Right>", 1)):
+            self.bind(k, lambda e, d=d: self._step(d))
+
+    def _x(self, v):
+        r = self.knob / 2
+        return r + (v - self.lo) / (self.hi - self.lo) * (self.w - 2 * r)
+
+    def draw(self):
+        S = self.app.S
+        self.delete("all")
+        th = S(6)
+        y0 = (self.h - th) // 2
+        self.create_image(0, y0, anchor="nw", image=aa_shape(self.w, th, th / 2, SURF2, self.bgc))
+        x = self._x(self.val)
+        if x > th:
+            self.create_image(0, y0, anchor="nw", image=aa_shape(int(x), th, th / 2, BLUE, self.bgc))
+        k = self.knob
+        self.create_image(x, self.h / 2, image=aa_shape(k, k, k / 2, "#ffffff", self.bgc))
+
+    def _drag(self, e):
+        r = self.knob / 2
+        f = min(1.0, max(0.0, (e.x - r) / max(1, self.w - 2 * r)))
+        v = self.lo + f * (self.hi - self.lo)
+        v = int(round(v / self.res) * self.res)
+        if v != self.val:
+            self.val = v
+            self.draw()
+            if hasattr(self, "on_change"):
+                self.on_change(v)
+
+    def _step(self, d):
+        self.val = min(self.hi, max(self.lo, self.val + d * self.res))
+        self.draw()
+        self.cmd(self.val)
+
+
+# ----------------------------------------------------------------------------
+# Dark rounded drop-down menu (replaces the plain Windows menu)
+# ----------------------------------------------------------------------------
+class PopupMenu:
+    """items: (icon, label, command[, colour]) or None for a separator."""
+    current = None
+
+    def __init__(self, app, items, x, y):
+        if PopupMenu.current:
+            PopupMenu.current.close()
+        PopupMenu.current = self
+        self.app = app
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.overrideredirect(True)
+        t.attributes("-topmost", True)
+        bgc = "#1c1f26"
+        t.configure(bg=bgc)
+        W = S(224)
+        rh = S(34)
+        fr = tk.Frame(t, bg=bgc)
+        fr.pack(fill="both", expand=True, padx=S(6), pady=S(6))
+        for it in items:
+            if it is None:
+                tk.Frame(fr, bg=BORDER, height=1).pack(fill="x", padx=S(10), pady=S(4))
+                continue
+            icon, label, cmd = it[:3]
+            col = it[3] if len(it) > 3 else TXT
+            c = tk.Canvas(fr, width=W - S(12), height=rh, bg=bgc, highlightthickness=0, cursor="hand2")
+            c.pack()
+            bgid = c.create_image(0, 0, anchor="nw", image=aa_shape(W - S(12), rh, S(8), bgc, bgc))
+            c.create_text(S(18), rh / 2, text=G(icon) if icon else "", font=F["icon_s"], fill=SUB if col == TXT else col)
+            c.create_text(S(42), rh / 2, text=label, anchor="w", font=F["body"], fill=col)
+            c.bind("<Enter>", lambda e, c=c, i=bgid: c.itemconfig(i, image=aa_shape(W - S(12), rh, S(8), HOVER, bgc)))
+            c.bind("<Leave>", lambda e, c=c, i=bgid: c.itemconfig(i, image=aa_shape(W - S(12), rh, S(8), bgc, bgc)))
+            c.bind("<ButtonRelease-1>", lambda e, cmd=cmd: self.run(cmd))
+        t.update_idletasks()
+        H = t.winfo_reqheight()
+        l, tp, r, b = work_area(app.root)
+        x = min(max(l + S(4), x), r - W - S(4))
+        y = y if y + H < b else y - H
+        t.geometry(f"{W}x{H}+{x}+{max(tp, y)}")
+        round_corners(t)
+        set_capture_hidden(t, app.cfg.get("hide_capture"))
+        t.bind("<FocusOut>", lambda e: t.after(120, self._maybe_close))
+        t.bind("<Escape>", lambda e: self.close())
+        t.focus_force()
+        t.after(80, lambda: app.root.bind_all("<Button-1>", self._outside, add="+"))
+
+    def _outside(self, e):
+        try:
+            if e.widget.winfo_toplevel() is not self.t:
+                self.close()
+        except Exception:
+            self.close()
+
+    def _maybe_close(self):
+        try:
+            if self.t.focus_get() is None:
+                self.close()
+        except Exception:
+            self.close()
+
+    def run(self, cmd):
+        self.close()
+        self.app.root.after(10, cmd)
+
+    def close(self):
+        if PopupMenu.current is self:
+            PopupMenu.current = None
+        try:
+            self.app.root.unbind_all("<Button-1>")
+            self.t.destroy()
+        except tk.TclError:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# Settings window: a sidebar with pages, one topic at a time
 # ----------------------------------------------------------------------------
 class SettingsWin:
-    def __init__(self, app):
+    PAGES = [("account", "cal", "Google Calendar"), ("look", "edit", "Appearance"),
+             ("remind", "ring", "Reminders"), ("screen", "clock", "Screen time"),
+             ("privacy", "settings", "Privacy"), ("about", "check", "Updates & system")]
+
+    def __init__(self, app, page="account"):
         self.app = app
         S = app.S
         top = self.t = tk.Toplevel(app.root)
         top.title("Task Master \u00b7 Settings")
         top.configure(bg=BG)
-        top.resizable(False, True)
         dark_titlebar(top)
-        self.sa = ScrollArea(top, BG, step=S(24))
-        self.sa.pack(fill="both", expand=True)
-        t = self.sa.inner          # everything goes in a scrollable area (Up/Down/PgUp/PgDn)
-        pad = S(20)
-        tk.Label(t, text="Settings", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(8)))
-        c = app.cfg
-        self.pad = pad
+        W, H = min(S(900), top.winfo_screenwidth() - S(40)), min(S(600), top.winfo_screenheight() - S(100))
+        top.geometry(f"{W}x{H}+{(top.winfo_screenwidth() - W) // 2}+{max(10, (top.winfo_screenheight() - H) // 2 - S(30))}")
+        top.minsize(S(820), S(440))
         app.settings_win = self
         top.protocol("WM_DELETE_WINDOW", self.close)
-        tk.Label(t, text="GOOGLE CALENDAR", font=F["tiny_b"], fg=DIM, bg=BG).pack(anchor="w", padx=pad,
-                                                                                 pady=(S(8), S(4)))
-        self.gbox = tk.Frame(t, bg=SURF)
-        self.gbox.pack(fill="x", padx=pad)
-        self.render_google()
 
-        def section(txt):
-            tk.Label(t, text=txt.upper(), font=F["tiny_b"], fg=DIM, bg=BG).pack(anchor="w", padx=pad,
-                                                                                pady=(S(12), S(4)))
+        side = tk.Frame(top, bg="#0f1115", width=S(200))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        hd = tk.Frame(side, bg="#0f1115")
+        hd.pack(fill="x", padx=S(16), pady=(S(18), S(16)))
+        self.logo = app.logo_img(28)
+        if self.logo:
+            tk.Label(hd, image=self.logo, bg="#0f1115").pack(side="left", padx=(0, S(8)))
+        tk.Label(hd, text="Settings", font=F["h1"], fg=TXT, bg="#0f1115").pack(side="left")
+        self.navs = {}
+        for key, icon, label in self.PAGES:
+            c = tk.Canvas(side, width=S(176), height=S(38), bg="#0f1115", highlightthickness=0, cursor="hand2")
+            c.pack(padx=S(12), pady=S(1))
+            c._bg = c.create_image(0, 0, anchor="nw", image=aa_shape(S(176), S(38), S(9), "#0f1115", "#0f1115"))
+            c._ic = c.create_text(S(18), S(19), text=G(icon), font=F["icon_s"], fill=SUB)
+            c._tx = c.create_text(S(40), S(19), text=label, anchor="w", font=F["body"], fill=SUB)
+            c.bind("<Button-1>", lambda e, k=key: self.show(k))
+            c.bind("<Enter>", lambda e, k=key: self._hover(k, True))
+            c.bind("<Leave>", lambda e, k=key: self._hover(k, False))
+            self.navs[key] = c
+        tk.Label(side, text=f"{APP_NAME} {APP_VERSION}", font=F["tiny"], fg=DIM, bg="#0f1115").pack(
+            side="bottom", anchor="w", padx=S(18), pady=S(14))
 
-        def scale(label, lo, hi, val, cmd, res=1, fmt=str):
-            fr = tk.Frame(t, bg=BG)
-            fr.pack(fill="x", padx=pad)
-            top = tk.Frame(fr, bg=BG)
-            top.pack(fill="x")
-            tk.Label(top, text=label, font=F["body"], fg=TXT, bg=BG).pack(side="left")
-            vl = tk.Label(top, text=fmt(val), font=F["small_b"], fg=SUB, bg=BG)
-            vl.pack(side="right")
-
-            def on(v):
-                v = int(float(v))
-                vl.config(text=fmt(v))
-                cmd(v)
-            sc = tk.Scale(fr, from_=lo, to=hi, orient="horizontal", resolution=res, showvalue=False,
-                          bg=BG, fg=TXT, troughcolor=SURF2, highlightthickness=0, bd=0, sliderrelief="flat",
-                          activebackground=BLUE, sliderlength=S(18), width=S(10), command=on, length=S(340))
-            sc.set(val)
-            sc.pack(fill="x", pady=(S(2), S(6)))
-
-        def toggle(label, key, cmd=None):
-            fr = tk.Frame(t, bg=BG)
-            fr.pack(fill="x", padx=pad, pady=S(4))
-            tk.Label(fr, text=label, font=F["body"], fg=TXT, bg=BG, anchor="w", justify="left",
-                     wraplength=S(290)).pack(side="left")
-
-            def on(v):
-                app.set_cfg(key, v)
-                if cmd:
-                    cmd(v)
-            Toggle(fr, app, c.get(key), on, BG).pack(side="right")
-
-        section("Look")
-        scale("Transparency", 30, 100, int(c["alpha"] * 100), lambda v: app.set_alpha(v / 100),
-              fmt=lambda v: f"{v}%")
-        scale("Widget height", 380, 900, c["h"], app.set_height, res=10, fmt=lambda v: f"{v}px")
-        fr = tk.Frame(t, bg=BG)
-        fr.pack(fill="x", padx=pad, pady=S(4))
-        tk.Label(fr, text="Where it sits", font=F["body"], fg=TXT, bg=BG).pack(side="left")
-        chips(fr, app, [("desktop", "Desktop"), ("bottom", "Behind apps"), ("top", "Always on top")],
-              c["pin_mode"], app.set_pin, BG).pack(side="right")
-
-        section("Reminders")
-        fr = tk.Frame(t, bg=BG)
-        fr.pack(fill="x", padx=pad, pady=S(4))
-        tk.Label(fr, text="Remind before start", font=F["body"], fg=TXT, bg=BG).pack(side="left")
-        chips(fr, app, [(0, "Off"), (5, "5m"), (10, "10m"), (15, "15m")], c["pre_notify_min"],
-              lambda v: app.set_cfg("pre_notify_min", v), BG).pack(side="right")
-        toggle("Sounds (notification + congrats chime)", "sound")
-        toggle("Hold pop-ups while a fullscreen game/video is open (sound still plays)", "hold_in_fullscreen")
-
-        section("Screen time")
-        scale("Away after no input for", 30, 600, c["idle_threshold"],
-              lambda v: app.set_cfg("idle_threshold", v), res=30,
-              fmt=lambda v: f"{v // 60}m {v % 60}s" if v % 60 else f"{v // 60}m")
-        toggle("Count fullscreen games / videos as active (controller, watching)", "fullscreen_active")
-
-        section("Notification position on screen")
-        pf = tk.Frame(t, bg=BG)
-        pf.pack(fill="x", padx=pad, pady=S(4))
-        spots = {}
-
-        def paint_pos(sel):
-            for k, l in spots.items():
-                l.config(bg=BLUE if k == sel else SURF2, fg="white" if k == sel else TXT)
-
-        def pick_pos(k):
-            paint_pos(k)
-            app.set_cfg("toast_pos", k)
-        rl = tk.Frame(pf, bg=BG)
-        rl.pack(side="left", fill="y", padx=(0, S(6)))
-        tk.Label(rl, text="Top", font=F["tiny"], fg=SUB, bg=BG).pack(anchor="e", pady=(S(6), 0))
-        tk.Label(rl, text="Bottom", font=F["tiny"], fg=SUB, bg=BG).pack(anchor="e", side="bottom", pady=(0, S(6)))
-        screen = tk.Frame(pf, bg="#0b0c0f", highlightthickness=1, highlightbackground=BORDER)
-        screen.pack(side="left")
-        for r_, vk in enumerate(("t", "b")):
-            for c_, hk in enumerate(("l", "c", "r")):
-                k = vk + hk
-                l = tk.Label(screen, text={"l": "Left", "c": "Centre", "r": "Right"}[hk], font=F["tiny_b"],
-                             width=7, pady=S(3), cursor="hand2")
-                l.grid(row=r_ * 2, column=c_, padx=S(4), pady=(S(4), S(4)) if r_ == 0 else (S(22), S(4)))
-                l.bind("<Button-1>", lambda e, k=k: pick_pos(k))
-                spots[k] = l
-        paint_pos(c.get("toast_pos", "br"))
-        tb = tk.Label(pf, text="Test", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(14), pady=S(5),
-                      cursor="hand2")
-        tb.pack(side="right", anchor="s")
-        tb.bind("<Button-1>", lambda e: app.notifier.notify("Starting in 5 min", "Example task name",
-                                                             "2:00 PM \u2013 3:00 PM", AMBER, "ring"))
-        pillify(tb, SURF2, HOVER)
-
-        section("Privacy")
-        toggle("Hide Task Master from screen recording, screenshots and screen sharing "
-               "(OBS, Game Bar, Discord, Snipping Tool). You still see it.", "hide_capture",
-               lambda v: app.apply_capture())
-
-        section("Updates")
-        uf = tk.Frame(t, bg=BG)
-        uf.pack(fill="x", padx=pad, pady=S(4))
-        tk.Label(uf, text=f"Version {APP_VERSION}", font=F["body"], fg=TXT, bg=BG).pack(side="left")
-        ub = tk.Label(uf, text="Check for updates", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
-                      cursor="hand2")
-        ub.pack(side="right")
-        ub.bind("<Button-1>", lambda e: app.updater.check(True))
-        pillify(ub, SURF2, HOVER)
-        toggle("Check for updates automatically (when Task Master starts, then every 6 hours)", "auto_update")
-
-        section("System")
-        toggle("Start with Windows", "startup", set_startup)
-        fr = tk.Frame(t, bg=BG)
-        fr.pack(fill="x", padx=pad, pady=(S(10), pad))
-        ob = tk.Label(fr, text="Open data folder", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12),
-                      pady=S(5), cursor="hand2")
-        ob.pack(side="left")
-        ob.bind("<Button-1>", lambda e: app.open_folder())
-        pillify(ob, SURF2, HOVER)
-        tk.Label(fr, text=f"{APP_NAME} {APP_VERSION}", font=F["tiny"], fg=DIM, bg=BG).pack(side="right")
-        top.update_idletasks()
-        w = t.winfo_reqwidth()
-        h = min(t.winfo_reqheight(), top.winfo_screenheight() - S(120))
-        self.sa.c.config(width=w)
-        top.geometry(f"{w}x{h}")
+        self.body = ScrollArea(top, BG, step=S(24))
+        self.body.pack(side="left", fill="both", expand=True)
+        self.page = None
+        self.show(page)
         top.lift()
         top.focus_force()
+
+    # ---- navigation
+    def _paint_nav(self, key, state):
+        S = self.app.S
+        c = self.navs[key]
+        fill = {"on": SURF2, "hot": "#171a20", "off": "#0f1115"}[state]
+        c.itemconfig(c._bg, image=aa_shape(S(176), S(38), S(9), fill, "#0f1115"))
+        c.itemconfig(c._tx, fill=TXT if state == "on" else SUB)
+        c.itemconfig(c._ic, fill=BLUE if state == "on" else SUB)
+
+    def _hover(self, key, on):
+        if key != self.page:
+            self._paint_nav(key, "hot" if on else "off")
+
+    def show(self, key):
+        self.page = key
+        for k in self.navs:
+            self._paint_nav(k, "on" if k == key else "off")
+        sa = self.body
+        sa.clear()
+        self.inner = sa.inner
+        getattr(self, "page_" + key)()
+        tk.Frame(self.inner, bg=BG, height=self.app.S(16)).pack()
+        sa.commit()
+        sa.c.yview_moveto(0)
 
     def close(self):
         if self.app.settings_win is self:
             self.app.settings_win = None
         self.t.destroy()
 
+    # ---- building blocks
+    def title(self, text, sub=None):
+        S = self.app.S
+        tk.Label(self.inner, text=text, font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=S(24), pady=(S(20), 0))
+        if sub:
+            tk.Label(self.inner, text=sub, font=F["small"], fg=SUB, bg=BG, wraplength=S(480), justify="left").pack(
+                anchor="w", padx=S(24), pady=(S(2), S(6)))
+
+    def card(self):
+        S = self.app.S
+        f = tk.Frame(self.inner, bg=SURF)
+        f.pack(fill="x", padx=S(24), pady=(S(10), 0))
+        return f
+
+    def row(self, card, label, desc=None, first=False):
+        """A line inside a card: text on the left, returns the frame for the control on the right."""
+        S = self.app.S
+        if not first:
+            tk.Frame(card, bg=BORDER, height=1).pack(fill="x", padx=S(14))
+        r = tk.Frame(card, bg=SURF)
+        r.pack(fill="x", padx=S(16), pady=S(11))
+        left = tk.Frame(r, bg=SURF)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text=label, font=F["body"], fg=TXT, bg=SURF, anchor="w").pack(fill="x")
+        if desc:
+            tk.Label(left, text=desc, font=F["tiny"], fg=SUB, bg=SURF, anchor="w", justify="left",
+                     wraplength=S(300)).pack(fill="x", pady=(S(1), 0))
+        right = tk.Frame(r, bg=SURF)
+        right.pack(side="right", padx=(S(12), 0))
+        return right
+
+    def toggle(self, card, label, key, desc=None, cmd=None, first=False):
+        right = self.row(card, label, desc, first)
+
+        def on(v):
+            self.app.set_cfg(key, v)
+            if cmd:
+                cmd(v)
+        Toggle(right, self.app, self.app.cfg.get(key), on, SURF).pack()
+
+    def slider(self, card, label, lo, hi, val, cmd, res=1, fmt=str, desc=None, first=False):
+        right = self.row(card, label, desc, first)
+        vl = tk.Label(right, text=fmt(val), font=F["small_b"], fg=SUB, bg=SURF, width=7, anchor="e")
+        sl = Slider(right, self.app, lo, hi, val, cmd, res=res, width=self.app.S(200), bg=SURF)
+        sl.on_change = lambda v: (vl.config(text=fmt(v)), cmd(v) if label == "Transparency" else None)
+        sl.pack(side="left")
+        vl.pack(side="left", padx=(self.app.S(8), 0))
+
+    def button(self, parent, text, cmd, fill=SURF2, hover=HOVER, fg=TXT, side="left"):
+        S = self.app.S
+        b = tk.Label(parent, text=text, font=F["small_b"], bg=fill, fg=fg, padx=S(14), pady=S(6), cursor="hand2")
+        b.pack(side=side, padx=(0, S(6)))
+        b.bind("<Button-1>", lambda e: cmd())
+        pillify(b, fill, hover)
+        return b
+
+    # ---- pages
+    def page_account(self):
+        self.title("Google Calendar", "Your tasks are kept in a calendar called \u201cTask Master\u201d in your Google "
+                   "account, so you see them on your phone and on the web. Changes made there come back here.")
+        self.gbox = self.card()
+        self.render_google()
+
     def render_google(self):
         app, S = self.app, self.app.S
         g = app.gsync
-        box = self.gbox
-        for ch in box.winfo_children():
+        if not getattr(self, "gbox", None) or not self.gbox.winfo_exists():
+            return
+        for ch in self.gbox.winfo_children():
             ch.destroy()
-        inner = tk.Frame(box, bg=SURF)
-        inner.pack(fill="x", padx=S(14), pady=S(12))
+        box = tk.Frame(self.gbox, bg=SURF)
+        box.pack(fill="x", padx=S(18), pady=S(16))
         if g.signed_in:
-            av = tk.Label(inner, bg=SURF, bd=0)
-            avatar_label(av, app, g.photo, S(44), SURF, g.state.get("name") or g.state.get("email", ""))
-            av.pack(side="left", padx=(0, S(12)))
-            info = tk.Frame(inner, bg=SURF)
+            top = tk.Frame(box, bg=SURF)
+            top.pack(fill="x")
+            av = tk.Label(top, bg=SURF, bd=0)
+            avatar_label(av, app, g.photo, S(52), SURF, g.state.get("name") or g.state.get("email", ""))
+            av.pack(side="left", padx=(0, S(14)))
+            info = tk.Frame(top, bg=SURF)
             info.pack(side="left", fill="x", expand=True)
             tk.Label(info, text=g.state.get("name") or "Google account", font=F["semi"], fg=TXT, bg=SURF,
                      anchor="w").pack(fill="x")
             tk.Label(info, text=g.state.get("email", ""), font=F["small"], fg=SUB, bg=SURF, anchor="w").pack(fill="x")
-            self.gstatus = tk.Label(info, text=g.status or "Signed in", font=F["tiny"], fg=GREEN if "Synced" in
-                                    (g.status or "") else SUB, bg=SURF, anchor="w")
-            self.gstatus.pack(fill="x", pady=(S(2), 0))
+            st = tk.Frame(box, bg=SURF2)
+            st.pack(fill="x", pady=(S(14), S(12)))
+            self.gstatus = tk.Label(st, text="", font=F["small"], bg=SURF2, anchor="w", justify="left",
+                                    wraplength=S(440))
+            self.gstatus.pack(fill="x", padx=S(12), pady=S(9))
+            self.light_update()
             btns = tk.Frame(box, bg=SURF)
-            btns.pack(fill="x", padx=S(14), pady=(0, S(12)))
-            b1 = tk.Label(btns, text="Sync now", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
-                          cursor="hand2")
-            b1.pack(side="left")
-            b1.bind("<Button-1>", lambda e: (setattr(g, "next_try", 0), g.sync()))
-            pillify(b1, SURF2, HOVER)
-            b2 = tk.Label(btns, text="Sign out", font=F["small_b"], bg=SURF2, fg=RED, padx=S(12), pady=S(5),
-                          cursor="hand2")
-            b2.pack(side="left", padx=S(6))
-            b2.bind("<Button-1>", lambda e: g.logout())
-            pillify(b2, SURF2, HOVER)
-            tk.Label(btns, text="Calendar: \u201cTask Master\u201d", font=F["tiny"], fg=DIM, bg=SURF).pack(side="right")
+            btns.pack(fill="x")
+            self.button(btns, "Sync now", lambda: (setattr(g, "next_try", 0), g.sync()), BLUE, "#6a9dff", "white")
+            if g.fix_url:
+                self.button(btns, "Fix this in Google Cloud", lambda: webbrowser.open(g.fix_url))
+            if g.need_relogin:
+                self.button(btns, "Sign in again", lambda: (g.logout(), g.login(), self.render_google()))
+            self.button(btns, "Open Google Calendar", lambda: webbrowser.open("https://calendar.google.com"))
+            self.button(btns, "Sign out", g.logout, fg=RED, side="right")
         else:
-            tk.Label(inner, text="Sync your tasks with Google Calendar", font=F["semi"], fg=TXT, bg=SURF,
-                     anchor="w").pack(fill="x")
-            tk.Label(inner, text="Tasks appear in a \u201cTask Master\u201d calendar on your phone and the web; "
-                                 "changes made there come back here.", font=F["small"], fg=SUB, bg=SURF,
-                     anchor="w", justify="left", wraplength=S(360)).pack(fill="x", pady=(S(2), S(10)))
-            row = tk.Frame(inner, bg=SURF)
+            tk.Label(box, text="Not signed in", font=F["semi"], fg=TXT, bg=SURF, anchor="w").pack(fill="x")
+            tk.Label(box, text="Sign in once; Task Master keeps you signed in (stored encrypted on this PC).",
+                     font=F["small"], fg=SUB, bg=SURF, anchor="w").pack(fill="x", pady=(S(2), S(14)))
+            row = tk.Frame(box, bg=SURF)
             row.pack(fill="x")
             if g.login_busy:
-                tk.Label(row, text=g.status, font=F["small"], fg=AMBER, bg=SURF).pack(side="left")
-                cb = tk.Label(row, text="Cancel", font=F["small_b"], bg=SURF2, fg=TXT, padx=S(12), pady=S(5),
-                              cursor="hand2")
-                cb.pack(side="right")
-                cb.bind("<Button-1>", lambda e: g.cancel_login())
-                pillify(cb, SURF2, HOVER)
+                tk.Label(row, text="Finish signing in in your browser\u2026", font=F["small_b"], fg=AMBER,
+                         bg=SURF).pack(side="left")
+                self.button(row, "Cancel", g.cancel_login, side="right")
             else:
-                gb = tk.Label(row, text="  G   Sign in with Google  ", font=F["semi"], bg="#ffffff", fg="#1f1f1f",
-                              padx=S(14), pady=S(7), cursor="hand2")
+                gb = tk.Label(row, text="  G    Sign in with Google  ", font=F["semi"], bg="#ffffff", fg="#1f1f1f",
+                              padx=S(16), pady=S(8), cursor="hand2")
                 gb.pack(side="left")
                 gb.bind("<Button-1>", lambda e: (g.login(), self.render_google()))
-                pillify(gb, "#ffffff", "#e8eaed", radius=S(18))
-                if g.status:
-                    tk.Label(row, text=g.status, font=F["tiny"], fg=RED if "fail" in g.status.lower() or
-                             "refused" in g.status.lower() or "expired" in g.status.lower() else SUB, bg=SURF,
-                             wraplength=S(160), justify="left").pack(side="left", padx=S(10))
+                pillify(gb, "#ffffff", "#e8eaed")
+            if g.status and not g.login_busy:
+                tk.Label(box, text=g.status, font=F["small"], fg=RED, bg=SURF, anchor="w", justify="left",
+                         wraplength=S(440)).pack(fill="x", pady=(S(12), 0))
 
     def light_update(self):
         try:
             if getattr(self, "gstatus", None) and self.gstatus.winfo_exists():
-                st = self.app.gsync.status or ""
-                self.gstatus.config(text=st, fg=GREEN if st.startswith("Synced") else (AMBER if "Sync" in st else SUB))
+                g = self.app.gsync
+                st = g.status or "Signed in"
+                col = GREEN if st.startswith("Synced") else (AMBER if st.startswith(("Syncing", "Offline"))
+                                                             else (RED if g.fix_url or g.need_relogin else SUB))
+                self.gstatus.config(text=("\u2713  " if st.startswith("Synced") else "") + st, fg=col)
+                if bool(g.fix_url or g.need_relogin) != getattr(self, "_had_fix", False):
+                    self._had_fix = bool(g.fix_url or g.need_relogin)
+                    self.render_google()
         except tk.TclError:
             pass
+
+    def page_look(self):
+        app, S, c = self.app, self.app.S, self.app.cfg
+        self.title("Appearance")
+        k = self.card()
+        self.slider(k, "Transparency", 30, 100, int(c["alpha"] * 100), lambda v: app.set_alpha(v / 100),
+                    fmt=lambda v: f"{v}%", first=True)
+        self.slider(k, "Widget height", 380, 900, c["h"], app.set_height, res=10, fmt=lambda v: f"{v}px")
+        r = self.row(k, "Where it sits", "Desktop: behind your apps, shown when you look at the desktop")
+        chips(r, app, [("desktop", "Desktop"), ("bottom", "Behind apps"), ("top", "On top")],
+              c["pin_mode"], app.set_pin, SURF).pack()
+        k = self.card()
+        r = self.row(k, "Notification position", "Where reminders pop up on your screen", first=True)
+        self.button(r, "Test", lambda: app.notifier.notify("Starting in 5 min", "Example task", "2:00 PM \u2013 3:00 PM",
+                                                           AMBER, "ring"))
+        grid = tk.Frame(k, bg=SURF)
+        grid.pack(anchor="w", padx=S(16), pady=(0, S(14)))
+        spots = {}
+
+        def paint(sel):
+            for kk, l in spots.items():
+                l.config(image=aa_shape(S(78), S(28), S(7), BLUE if kk == sel else SURF2, SURF),
+                         fg="white" if kk == sel else TXT)
+
+        def pick(kk):
+            paint(kk)
+            app.set_cfg("toast_pos", kk)
+        for r_, vk in enumerate(("t", "b")):
+            tk.Label(grid, text="Top" if vk == "t" else "Bottom", font=F["tiny"], fg=SUB, bg=SURF, width=7,
+                     anchor="w").grid(row=r_, column=0)
+            for c_, hk in enumerate(("l", "c", "r")):
+                l = tk.Label(grid, text={"l": "Left", "c": "Centre", "r": "Right"}[hk], font=F["tiny_b"],
+                             compound="center", bg=SURF, bd=0, cursor="hand2")
+                l.grid(row=r_, column=c_ + 1, padx=S(3), pady=S(3))
+                l.bind("<Button-1>", lambda e, kk=vk + hk: pick(kk))
+                spots[vk + hk] = l
+        paint(c.get("toast_pos", "br"))
+
+    def page_remind(self):
+        app, c = self.app, self.app.cfg
+        self.title("Reminders")
+        k = self.card()
+        r = self.row(k, "Remind me before a task starts", first=True)
+        chips(r, app, [(0, "Off"), (5, "5m"), (10, "10m"), (15, "15m")], c["pre_notify_min"],
+              lambda v: app.set_cfg("pre_notify_min", v), SURF).pack()
+        self.toggle(k, "Sounds", "sound", "Reminder sound and the congrats chime")
+        self.toggle(k, "Quiet while gaming", "hold_in_fullscreen",
+                    "Hold pop-ups while a fullscreen game or video is open (the sound still plays)")
+
+    def page_screen(self):
+        app, c = self.app, self.app.cfg
+        self.title("Screen time", "Active time counts only while you use the keyboard or mouse.")
+        k = self.card()
+        self.slider(k, "Away after no input for", 30, 600, c["idle_threshold"],
+                    lambda v: app.set_cfg("idle_threshold", v), res=30,
+                    fmt=lambda v: f"{v // 60}m {v % 60}s" if v % 60 else f"{v // 60}m", first=True)
+        self.toggle(k, "Fullscreen counts as active", "fullscreen_active",
+                    "Games with a controller and videos you watch without touching the mouse")
+
+    def page_privacy(self):
+        app = self.app
+        self.title("Privacy", "Everything stays on this PC unless you sign in with Google.")
+        k = self.card()
+        self.toggle(k, "Hide from screen recording", "hide_capture",
+                    "OBS, Game Bar, Discord, Snipping Tool won't capture Task Master. You still see it.",
+                    lambda v: app.apply_capture(), first=True)
+        r = self.row(k, "Your data folder", BASE)
+        self.button(r, "Open", app.open_folder)
+        r = self.row(k, "Privacy notice", "What Task Master records and what it sends")
+        self.button(r, "Read", lambda: WelcomeDialog(app, readonly=True))
+
+    def page_about(self):
+        app = self.app
+        self.title("Updates & system")
+        k = self.card()
+        r = self.row(k, f"{APP_NAME} {APP_VERSION}", "Updates come from GitHub Releases", first=True)
+        self.button(r, "Check for updates", lambda: app.updater.check(True))
+        self.toggle(k, "Check automatically", "auto_update", "When Task Master starts, then every 6 hours")
+        k = self.card()
+        self.toggle(k, "Start with Windows", "startup", "Open Task Master when you sign in to Windows",
+                    set_startup, first=True)
+        r = self.row(k, "Restart Task Master")
+        self.button(r, "Restart", app.restart)
 
 
 # ----------------------------------------------------------------------------
@@ -3419,8 +3620,9 @@ YOUR CONTROL
 
 
 class WelcomeDialog:
-    def __init__(self, app):
+    def __init__(self, app, readonly=False):
         self.app = app
+        self.readonly = readonly
         S = app.S
         t = self.t = tk.Toplevel(app.root)
         t.title(f"Welcome to {APP_NAME}")
@@ -3445,6 +3647,17 @@ class WelcomeDialog:
         txt.insert("1.0", POLICY_TEXT)
         txt.config(state="disabled")
         txt.pack(fill="both")
+        if readonly:
+            br = tk.Frame(t, bg=BG)
+            br.pack(fill="x", padx=pad, pady=(S(16), pad))
+            ok = tk.Label(br, text="Close", font=F["semi"], bg=SURF2, fg=TXT, padx=S(20), pady=S(8), cursor="hand2")
+            ok.pack(side="right")
+            ok.bind("<Button-1>", lambda e: t.destroy())
+            pillify(ok, SURF2, HOVER, radius=S(8))
+            t.protocol("WM_DELETE_WINDOW", t.destroy)
+            t.lift()
+            t.focus_force()
+            return
         opts = tk.Frame(t, bg=BG)
         opts.pack(fill="x", padx=pad, pady=(S(14), 0))
         self.startup = False
@@ -3521,9 +3734,8 @@ def http_json(url, method="GET", data=None, headers=None, form=False, timeout=20
             return e.code, None
 
 
-def http_bytes(url, timeout=20, progress=None, dest=None):
-    req = urllib.request.Request(url, headers={"User-Agent": f"TaskMaster/{APP_VERSION}",
-                                               "Accept": "application/octet-stream"})
+def http_bytes(url, timeout=20, progress=None, dest=None, accept="application/octet-stream"):
+    req = urllib.request.Request(url, headers={"User-Agent": f"TaskMaster/{APP_VERSION}", "Accept": accept})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         total = int(r.headers.get("Content-Length") or 0)
         got = 0
@@ -3588,7 +3800,29 @@ def _client():
 
 _OC = "L0MQByQEHQA6G0lGX1NJQllAZFNHW31ZQUJSXxgSFRUNFg0GYgZDGTwKSxsGGkULExEAFx9JJwIQDnwIXRUVAl5KAhwEEwMVIRIWGS4OHQAAHFlKBhwGVkNQdgIfAigPBysWF04WAAdJTk9SEy4wOB05XkcKNGMeLzUIA18gZzQsHnwSRy00IXwUNDYuAAFSKQ=="
 
-GOOGLE_SCOPES = "openid email profile https://www.googleapis.com/auth/calendar.app.created"
+CAL_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"
+GOOGLE_SCOPES = "openid email profile " + CAL_SCOPE
+
+
+class GoogleError(Exception):
+    def __init__(self, code, data, what):
+        err = (data or {}).get("error") if isinstance(data, dict) else None
+        reason, msg = "", ""
+        if isinstance(err, dict):
+            msg = err.get("message", "")
+            errs = err.get("errors") or []
+            reason = (errs[0].get("reason") if errs else "") or ""
+            for d in err.get("details") or []:
+                reason = d.get("reason") or reason
+        self.code, self.reason, self.msg, self.what = code, reason, msg, what
+        super().__init__(f"{what}: {code} {reason} {msg}")
+
+
+def _project_number():
+    try:
+        return _client()[0].split("-")[0]
+    except Exception:
+        return ""
 GCAL = "https://www.googleapis.com/calendar/v3"
 
 
@@ -3606,7 +3840,9 @@ def make_avatar(app, raw, size, bg, name=""):
             raise ValueError
         canvas.paste(im.resize((big, big), Image.LANCZOS), (0, 0), mask)
         return ImageTk.PhotoImage(canvas.resize((size, size), Image.LANCZOS))
-    except Exception:
+    except Exception as e:
+        if raw:
+            log(f"avatar: {type(e).__name__}: {e}")
         return aa_shape(size, size, size / 2, PURPLE, bg)
 
 
@@ -3645,6 +3881,8 @@ class GoogleSync:
         self.state = {}             # refresh_token, access_token, expires, email, name, picture, cal_id, sync_token
         self.photo = None           # raw bytes of the profile picture
         self.status = ""
+        self.fix_url = None          # link to fix a Google Cloud setting, shown as a button
+        self.need_relogin = False    # calendar permission missing -> sign in again
         self.last_ok = 0.0
         self.next_try = time.time() + 8
         self.fail = 0
@@ -3738,15 +3976,25 @@ class GoogleSync:
             if code != 200 or not tok or "refresh_token" not in tok:
                 self.q.put(("login_fail", f"Google refused the sign-in ({code})."))
                 return
+            if CAL_SCOPE not in (tok.get("scope") or ""):
+                self.q.put(("login_fail", "You signed in, but the calendar permission box wasn't ticked. "
+                                          "Click Sign in with Google again and tick \u201cMake secondary Google "
+                                          "calendars\u2026\u201d."))
+                return
             hdr = {"Authorization": "Bearer " + tok["access_token"]}
             _, info = http_json("https://openidconnect.googleapis.com/v1/userinfo", headers=hdr)
             info = info or {}
             pic = None
             if info.get("picture"):
-                try:
-                    pic = http_bytes(re.sub(r"=s\\d+(-c)?$", "", info["picture"]) + "=s128-c")
-                except Exception:
-                    pic = None
+                for u in (re.sub(r"=s\d+(-c)?$", "", info["picture"]) + "=s128-c", info["picture"]):
+                    try:
+                        pic = http_bytes(u, accept="image/*")
+                        if pic:
+                            break
+                    except Exception as e:
+                        log(f"photo download failed: {e}")
+            else:
+                log("userinfo has no picture")
             self.q.put(("login_ok", tok, info, pic))
         except Exception as e:
             log(traceback.format_exc())
@@ -3793,7 +4041,7 @@ class GoogleSync:
         self.last_start = time.time()
         push = [dict(r) for r in st.db.execute("SELECT * FROM tasks WHERE dirty=1")]
         dels = [r[0] for r in st.db.execute("SELECT gid FROM gdeleted")]
-        job = {"state": dict(self.state), "push": push, "dels": dels}
+        job = {"state": dict(self.state), "push": push, "dels": dels, "want_photo": self.photo is None}
         self.status = "Syncing\u2026"
         self.app.google_changed(light=True)
         threading.Thread(target=self._sync_worker, args=(job,), daemon=True).start()
@@ -3835,6 +4083,16 @@ class GoogleSync:
         try:
             tk_ = self._token(state)
             H = {"Authorization": "Bearer " + tk_}
+            if job.get("want_photo"):
+                try:
+                    _, info = http_json("https://openidconnect.googleapis.com/v1/userinfo", headers=H)
+                    pic = (info or {}).get("picture")
+                    if pic:
+                        res["photo"] = http_bytes(re.sub(r"=s\d+(-c)?$", "", pic) + "=s128-c", accept="image/*")
+                        if info.get("name"):
+                            res["name"] = info["name"]
+                except Exception as e:
+                    log(f"photo refresh failed: {e}")
             cal = state.get("cal_id")
             if cal:
                 code, _ = http_json(f"{GCAL}/calendars/{quote(cal, safe='')}", headers=H)
@@ -3855,7 +4113,7 @@ class GoogleSync:
                     body.pop("timeZone")
                     code, c = http_json(f"{GCAL}/calendars", "POST", body, headers=H)
                 if code not in (200, 201):
-                    raise ConnectionError(f"create calendar {code}")
+                    raise GoogleError(code, c, "create calendar")
                 cal = c["id"]
                 state["cal_id"] = cal
                 state.pop("sync_token", None)
@@ -3878,7 +4136,7 @@ class GoogleSync:
                 if code in (200, 201) and ev:
                     res["pushed"].append((t["id"], ev["id"], ev.get("updated"), t.get("lupdated") or 0))
                 elif code in (401, 403):
-                    raise PermissionError(f"push {code}")
+                    raise GoogleError(code, ev, "save task")
             # pull changes made in Google Calendar
             tokn = state.get("sync_token")
             params = {"singleEvents": "true", "showDeleted": "true", "maxResults": "2500"}
@@ -3899,7 +4157,7 @@ class GoogleSync:
                     page = None
                     continue
                 if code != 200 or data is None:
-                    raise ConnectionError(f"list {code}")
+                    raise GoogleError(code, data, "read calendar")
                 res["items"] += data.get("items", [])
                 page = data.get("nextPageToken")
                 if not page:
@@ -3908,6 +4166,12 @@ class GoogleSync:
         except PermissionError as e:
             res["error"] = str(e)
             res["auth"] = True
+        except GoogleError as e:
+            res["error"] = str(e)
+            res["gerr"] = (e.code, e.reason, e.msg)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            res["error"] = f"offline: {e}"
+            res["offline"] = True
         except Exception as e:
             res["error"] = f"{type(e).__name__}: {e}"
         res["state"] = state
@@ -3944,6 +4208,7 @@ class GoogleSync:
             st.db.execute("UPDATE tasks SET dirty=1 WHERE gid IS NULL")
             st.db.commit()
             self.status = "Signed in"
+            self.fix_url, self.need_relogin = None, False
             self.next_try = 0
             app.google_changed()
             app.notifier.notify("Google Calendar", f"Signed in as {info.get('name') or info.get('email')}",
@@ -3963,15 +4228,39 @@ class GoogleSync:
                 return
             # keep cal / tokens even after a partial failure
             new_state = res["state"]
+            if res.get("photo") and self.signed_in:
+                self.photo = res["photo"]
+                if res.get("name"):
+                    self.state["name"] = res["name"]
+                app.google_changed()
             if self.signed_in:
                 self.state.update({k: new_state.get(k) for k in ("access_token", "expires", "cal_id", "sync_token")})
                 self._save()
             changed = self.apply(res)
+            self.fix_url, self.need_relogin = None, False
             if res["error"]:
                 self.fail += 1
                 self.next_try = time.time() + min(600, 60 * self.fail)
-                self.status = "Offline \u2014 will sync when you're connected" if "URLError" in res["error"] or \
-                    "timed out" in res["error"] or "ConnectionError" in res["error"] else "Sync problem: " + res["error"]
+                if res.get("offline"):
+                    self.status = "Offline \u2014 will sync when you're connected"
+                elif res.get("gerr"):
+                    code, reason, gmsg = res["gerr"]
+                    low = (reason + " " + gmsg).lower()
+                    if "accessnotconfigured" in low or "service_disabled" in low or "has not been used" in low \
+                            or "disabled" in low:
+                        self.status = ("Google Calendar API is turned off for this app's Google Cloud project. "
+                                       "Click \u201cFix this in Google Cloud\u201d, press Enable, wait a minute, "
+                                       "then Sync now.")
+                        self.fix_url = ("https://console.developers.google.com/apis/api/calendar-json.googleapis.com/"
+                                        f"overview?project={_project_number()}")
+                    elif "insufficient" in low or "scope" in low or code == 403:
+                        self.status = ("Task Master doesn't have permission to use your calendar. Click "
+                                       "\u201cSign in again\u201d and tick the calendar box on Google's page.")
+                        self.need_relogin = True
+                    else:
+                        self.status = f"Google said {code}: {gmsg or reason}"
+                else:
+                    self.status = "Sync problem: " + res["error"]
                 log("sync: " + res["error"])
             else:
                 self.fail = 0
@@ -4473,13 +4762,17 @@ class App:
         self.h_date = tk.Label(left, text="", font=F["small"], fg=SUB, bg=BG)
         self.h_date.pack(anchor="w")
         right = tk.Frame(hd, bg=BG)
-        right.pack(side="right")
+        right.pack(side="right", before=hd.winfo_children()[0])     # icons get their space first
         self.btn_more = self.icon_btn(right, "more", self.menu)
         self.btn_cal = self.icon_btn(right, "cal", self.open_calendar)
         self.btn_screen = self.icon_btn(right, "clock", lambda: self.set_view("screen"))
         self.btn_tasks = self.icon_btn(right, "list", lambda: self.set_view("tasks"))
         self.h_avatar = tk.Label(right, bg=BG, cursor="hand2", bd=0)
         self.h_avatar.bind("<Button-1>", lambda e: self.open_settings())
+        self.h_signin = tk.Label(right, text="Sign in", font=F["tiny_b"], bg=BG, fg=TXT, padx=self.S(9),
+                                 pady=self.S(3), cursor="hand2")
+        self.h_signin.bind("<Button-1>", lambda e: (self.gsync.login(), self.open_settings()))
+        pillify(self.h_signin, SURF2, HOVER)
         self.update_avatar()
         for w in (hd, left, self.h_title, self.h_date):
             w.bind("<ButtonPress-1>", self.drag_start)
@@ -4575,7 +4868,7 @@ class App:
         if not self.rules:
             self.rules = {r["id"]: r for r in self.store.rules()}
         d = dt.date.today()
-        self.h_date.config(text=f"{d:%A}, {d:%B} {d.day}")
+        self.h_date.config(text=f"{d:%a}, {d:%b} {d.day}")
         try:
             if self.cfg["view"] == "tasks":
                 self.refresh_tasks()
@@ -4760,44 +5053,19 @@ class App:
         return row
 
     def row_menu(self, tid):
-        m = self.make_menu()
-        m.add_command(label="  Edit", command=lambda: self.edit_task(tid))
         t = self.store.get_task(tid)
+        items = [("edit", "Edit", lambda: self.edit_task(tid))]
         if t:
-            m.add_command(label="  Mark as not done" if t["done"] else "  Mark as done",
-                          command=lambda: self.toggle_done(tid, None))
-        m.add_separator()
+            items.append(("check", "Mark as not done" if t["done"] else "Mark as done",
+                          lambda: self.toggle_done(tid, None)))
+        items.append(None)
         if t and t.get("rec_id"):
-            m.add_command(label="  Delete only this one", command=lambda: self.delete_task(tid, "one"))
-            m.add_command(label="  Delete this & all future", command=lambda: self.delete_task(tid, "future"))
+            items += [("delete", "Delete only this one", lambda: self.delete_task(tid, "one"), RED),
+                      ("delete", "Delete this & all future", lambda: self.delete_task(tid, "future"), RED)]
         else:
-            m.add_command(label="  Delete", command=lambda: self.delete_task(tid))
-        self.popup(m)
-
-    def end_rule(self, rid, occ, keep_id=None):
-        """Stop a repeating task from `occ` (YYYY-MM-DD) onward. Past ones stay as history."""
-        r = self.store.get_rule(rid)
-        self.store.delete_future_occ(rid, occ, keep_id)
-        if not r:
-            return
-        prev = (dt.date.fromisoformat(occ) - dt.timedelta(days=1)).isoformat()
-        if prev < r["start_date"]:
-            self.store.delete_rule(rid)
-        else:
-            self.store.update_rule(rid, until_date=prev)
-
-    def delete_task(self, tid, mode="one"):
-        t = self.store.get_task(tid)
-        if not t:
-            return
-        if t.get("rec_id") and mode == "future":
-            self.end_rule(t["rec_id"], t["occ_date"])
-            self.store.delete_task(tid)
-        else:
-            if t.get("rec_id"):
-                self.store.add_skip(t["rec_id"], t["occ_date"])   # so it isn't re-created
-            self.store.delete_task(tid)
-        self.refresh_all()
+            items.append(("delete", "Delete", lambda: self.delete_task(tid), RED))
+        x, y = self.root.winfo_pointerxy()
+        PopupMenu(self, items, x, y)
 
     def edit_task(self, tid):
         t = self.store.get_task(tid)
@@ -5097,10 +5365,13 @@ class App:
         if g is not None and g.signed_in:
             avatar_label(self.h_avatar, self, g.photo, self.S(24), BG,
                          g.state.get("name") or g.state.get("email", ""))
+            self.h_signin.pack_forget()
             if not self.h_avatar.winfo_ismapped():
                 self.h_avatar.pack(side="right", padx=(0, self.S(6)))
         else:
             self.h_avatar.pack_forget()
+            if g is not None and not self.h_signin.winfo_ismapped():
+                self.h_signin.pack(side="right", padx=(0, self.S(6)))
 
     def google_changed(self, light=False):
         """Google sign-in / sync status changed: update the header photo and the Settings panel."""
@@ -5134,21 +5405,25 @@ class App:
             m.grab_release()
 
     def menu(self):
-        m = self.make_menu()
-        m.add_command(label="  Add task", command=self.open_add)
-        m.add_command(label="  Calendar", command=self.open_calendar)
-        m.add_command(label="  Tasks" if self.cfg["view"] == "screen" else "  Screen time",
-                      command=lambda: self.set_view("tasks" if self.cfg["view"] == "screen" else "screen"))
-        m.add_separator()
-        m.add_command(label="  Settings", command=self.open_settings)
-        m.add_command(label="  Open data folder", command=self.open_folder)
-        m.add_separator()
+        scr = self.cfg["view"] == "screen"
+        items = [("add", "Add task", self.open_add),
+                 ("cal", "Calendar", self.open_calendar),
+                 ("list" if scr else "clock", "Tasks" if scr else "Screen time",
+                  lambda: self.set_view("tasks" if scr else "screen")),
+                 None,
+                 ("settings", "Settings", self.open_settings),
+                 ("folder", "Open data folder", self.open_folder),
+                 None]
         if getattr(self, "tray", None) and self.tray.ok:
-            m.add_command(label="  Hide to tray", command=self.toggle_visible)
-        m.add_command(label="  Check for updates", command=lambda: self.updater.check(True))
-        m.add_command(label="  Restart", command=self.restart)
-        m.add_command(label="  Exit Task Master", command=self.quit)
-        self.popup(m)
+            items.append(("hide", "Hide to tray", self.toggle_visible))
+        items += [("update", "Check for updates", lambda: self.updater.check(True)),
+                  ("refresh", "Restart", self.restart),
+                  ("power", "Exit Task Master", self.quit, RED)]
+        b = self.btn_more
+        x, y = b.winfo_rootx() + b.winfo_width() - self.S(224), b.winfo_rooty() + b.winfo_height() + self.S(4)
+        if not self.btn_more.winfo_ismapped() or abs(self.root.winfo_pointerx() - b.winfo_rootx()) > self.S(60):
+            x, y = self.root.winfo_pointerxy()
+        PopupMenu(self, items, x, y)
 
     # ---------- settings actions ----------
     def set_cfg(self, k, v):

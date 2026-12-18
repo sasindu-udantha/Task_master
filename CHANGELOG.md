@@ -3,6 +3,12 @@
 - **Tray icon** in the notification area: click to hide/show the widget; right-click for Calendar, Settings, Check for updates, Restart and Exit
 - Hover the tray icon to see today's screen time
 - Widget menu: Hide to tray, Check for updates, Restart
+- New **Settings** window with pages (Google Calendar, Appearance, Reminders, Screen time, Privacy, Updates & system) and smooth sliders
+- New dark rounded drop-down menus
+- **Sign in** button in the widget header when you are not signed in to Google
+- Google sync now shows the real problem (e.g. "Google Calendar API is turned off") with a button to fix it, instead of "Offline"
+- Fixed: Google profile photo was not downloaded
+- Checks that the calendar permission was given when you sign in
 
 ## Task Master 2.0.0
 
