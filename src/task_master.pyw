@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -2384,8 +2384,7 @@ class TaskDialog:
         t.lift()
         t.focus_force()
         self.title_e.focus_set()
-        t.after(400, lambda: t.winfo_exists() and app.cfg.get("pin_mode") != "top"
-                and t.attributes("-topmost", False))
+        t.after(400, lambda: app.front_after_popup(t))
 
     # ---- date
     def _qval(self):
@@ -4839,7 +4838,7 @@ class UpdateDialog:
         t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{max(10, (t.winfo_screenheight() - h) // 2 - 30)}")
         t.attributes("-topmost", True)
         t.lift()
-        t.after(500, lambda: t.winfo_exists() and t.attributes("-topmost", False))
+        t.after(500, lambda: self.app.front_after_popup(t))
         self.prog = None
 
     def start(self):
@@ -5100,6 +5099,7 @@ class App:
         self.tracker = Tracker(self)
         self.notifier = Notifier(self)
         self.cal_wins = []
+        self._lifted = set()
         self.ticks = 0
         self.cur_day = dt.date.today()
         self.parent_hwnd = None
@@ -5536,6 +5536,31 @@ class App:
                 d.set_scope("one")
         except Exception:
             pass
+
+    def end_rule(self, rid, occ, keep_id=None):
+        """Stop a repeating task from `occ` (YYYY-MM-DD) onward. Past ones stay as history."""
+        r = self.store.get_rule(rid)
+        self.store.delete_future_occ(rid, occ, keep_id)
+        if not r:
+            return
+        prev = (dt.date.fromisoformat(occ) - dt.timedelta(days=1)).isoformat()
+        if prev < r["start_date"]:
+            self.store.delete_rule(rid)
+        else:
+            self.store.update_rule(rid, until_date=prev)
+
+    def delete_task(self, tid, mode="one"):
+        t = self.store.get_task(tid)
+        if not t:
+            return
+        if t.get("rec_id") and mode == "future":
+            self.end_rule(t["rec_id"], t["occ_date"])
+            self.store.delete_task(tid)
+        else:
+            if t.get("rec_id"):
+                self.store.add_skip(t["rec_id"], t["occ_date"])   # so it isn't re-created
+            self.store.delete_task(tid)
+        self.refresh_all()                                    # Google Calendar follows on the next sync
 
     def edit_task(self, tid):
         t = self.store.get_task(tid)
@@ -6019,16 +6044,14 @@ class App:
             # it must always be in front of the widget, never hidden behind it
             catcher = self.glass.hwnds()[1] if self.glass else None
             if fg not in (h, catcher) and class_name(fg) != "Shell_TrayWnd":
-                fg_top = bool(user32.GetWindowLongW(fg, -20) & 0x8)
-                if mode == "top":
-                    if not fg_top:
-                        user32.SetWindowPos(fg, wt.HWND(-1), 0, 0, 0, 0, flags)   # above the pinned widget
-                elif topmost:
-                    user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)        # widget gives way
-                    if not fg_top:
-                        user32.SetWindowPos(h, wt.HWND(fg), 0, 0, 0, 0, flags)    # ...right behind it
-                self.glass_z()
+                self.keep_front(fg, flags)
             return                                    # you're using the widget / its dialogs
+        # another app is active now: our windows that were lifted "on top" go back to normal,
+        # so Settings / Calendar never float over your browser or other apps
+        for w in list(self._lifted):
+            self._lifted.discard(w)
+            if user32.IsWindow(w):
+                user32.SetWindowPos(w, wt.HWND(-2), 0, 0, 0, 0, flags)
         if mode == "top":
             return
         if mode == "desktop" and class_name(fg) in ("Progman", "WorkerW"):
@@ -6039,6 +6062,37 @@ class App:
                 user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)  # drop topmost (once)
             self.sit_on_desktop(h, flags)
         self.glass_z()
+
+    def keep_front(self, fg, flags=0x0613):
+        """One of our own windows is active: keep it in front of the widget. Pure Win32."""
+        h = getattr(self, "my_hwnd", None)
+        if not h or not fg or fg == h:
+            return
+        mode = self.cfg.get("pin_mode", "desktop")
+        topmost = bool(user32.GetWindowLongW(h, -20) & 0x8)
+        fg_top = bool(user32.GetWindowLongW(fg, -20) & 0x8)
+        if mode == "top":
+            if not fg_top:                           # above the pinned widget, only while you use it
+                user32.SetWindowPos(fg, wt.HWND(-1), 0, 0, 0, 0, flags)
+                self._lifted.add(fg)
+        elif topmost and not fg_top:                 # widget was over the desktop: tuck it behind
+            user32.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, flags)
+            user32.SetWindowPos(h, wt.HWND(fg), 0, 0, 0, 0, flags)
+        # (a menu/pop-up that is itself "on top" is already in front: leave the widget alone,
+        #  so it never jumps above your other apps)
+        self.glass_z()
+
+    def front_after_popup(self, t):
+        """A dialog was briefly 'on top' while opening; drop that, but stay in front of the widget."""
+        try:
+            if not t.winfo_exists():
+                return
+            if self.cfg.get("pin_mode") != "top":
+                t.attributes("-topmost", False)
+            if IS_WIN:
+                self.keep_front(user32.GetParent(t.winfo_id()) or t.winfo_id())
+        except tk.TclError:
+            pass
 
     def sit_on_desktop(self, h, flags):
         """Put the widget right above the desktop/wallpaper but below every app.

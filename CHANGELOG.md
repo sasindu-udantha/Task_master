@@ -1,3 +1,12 @@
+## 2.1.3
+
+- Fixed: deleting a task did nothing (the delete step had gone missing in 2.0.1). Delete works again
+  from the task menu, the Bucket list and the edit dialog, including "only this one" and
+  "this & all future" for repeating tasks; the change also goes to Google Calendar.
+- Fixed: "Edit this & all future" on repeating tasks.
+- Fixed: the widget could jump above your browser and other apps after using its menu or a dialog.
+  Settings / Calendar windows also stop staying on top once you switch to another app.
+
 ## 2.1.2
 
 - Graphics mode: dragging a glass window no longer glitches. While it moves it uses plain tinted
