@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -5501,7 +5501,6 @@ class App:
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
         self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
-        self.root.bind_all("<Key>", self.lock_key, add="+")
         if self.cfg.get("hard_close") and IS_WIN:
             for f in (GUARD_OFF, GUARD_PANIC):
                 try:
@@ -6209,6 +6208,8 @@ class App:
                                           GRAPHICS and set_acrylic(self.root, GLASS_TINT), self.glass_z()))
             if self.cfg.get("pin_mode") != "top":
                 self.root.after(200, self.push_bottom)
+            if self.locked:
+                self.root.after(250, self._focus_lock)
 
     def restart(self):
         """Start a fresh copy of Task Master, then close this one."""
@@ -6691,41 +6692,54 @@ class App:
                 self.lock_frame.destroy()
             except tk.TclError:
                 pass
-        LB, LS, LH = "#111318", "#272c36", "#333948"   # solid lock screen (never glass)
+        self._pin_buf = ""
+        LB = "#111318"                                  # solid lock screen (never glass)
         f = self.lock_frame = tk.Frame(self.root, bg=LB)
         f.place(x=0, y=0, relwidth=1, relheight=1)
         f.lift()
-        f.bind("<Button-1>", lambda e: "break")        # swallow clicks on the blank area
+        f.bind("<Button-1>", lambda e: self._focus_lock())   # click anywhere -> ready to type
         box = tk.Frame(f, bg=LB)
         box.place(relx=0.5, rely=0.5, anchor="center")
-        lg = self.logo_img(40)
+        lg = self.logo_img(44)
         if lg:
             self._lock_logo = lg
-            tk.Label(box, image=lg, bg=LB).pack(pady=(0, S(6)))
-        tk.Label(box, text="Enter your PIN", font=F["semi"], fg=TXT, bg=LB).pack()
+            tk.Label(box, image=lg, bg=LB).pack(pady=(0, S(10)))
+        tk.Label(box, text="Enter your PIN", font=F["h1"], fg=TXT, bg=LB).pack()
+        tk.Label(box, text="Type your 4-digit PIN", font=F["small"], fg=SUB, bg=LB).pack(pady=(S(2), 0))
         dots = tk.Frame(box, bg=LB)
-        dots.pack(pady=S(11))
+        dots.pack(pady=S(16))
         self._dots = []
         for i in range(4):
-            d = tk.Canvas(dots, width=S(16), height=S(16), bg=LB, highlightthickness=0)
-            d.pack(side="left", padx=S(6))
+            d = tk.Canvas(dots, width=S(18), height=S(18), bg=LB, highlightthickness=0)
+            d.pack(side="left", padx=S(8))
             self._dots.append(d)
         self._dot_bg = LB
         self._paint_dots()
-        self._lock_msg = tk.Label(box, text="", font=F["tiny"], fg=RED, bg=LB)
-        self._lock_msg.pack(pady=(0, S(4)))
-        pad = tk.Frame(box, bg=LB)
-        pad.pack()
-        keys = [("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("", "0", "⌫")]
-        for r, row in enumerate(keys):
-            for c, ch in enumerate(row):
-                if not ch:
-                    continue
-                b = tk.Label(pad, text=ch, font=F["semi"], bg=LS, fg=TXT, width=3, pady=S(7),
-                             cursor="hand2")
-                b.grid(row=r, column=c, padx=S(5), pady=S(5), ipadx=S(4))
-                pillify(b, LS, LH, radius=S(10))
-                b.bind("<Button-1>", lambda e, ch=ch: self._pin_key(ch))
+        self._lock_msg = tk.Label(box, text="", font=F["small"], fg=RED, bg=LB)
+        self._lock_msg.pack(pady=(S(6), 0))
+        # a hidden entry is the keyboard sink (reliable focus, even in Graphics mode)
+        self._pin_var = tk.StringVar()
+        e = self._pin_entry = tk.Entry(f, textvariable=self._pin_var, bg=LB, fg=LB, insertbackground=LB,
+                                       relief="flat", bd=0, width=1,
+                                       validate="key",
+                                       validatecommand=(f.register(lambda v: v.isdigit() and len(v) <= 4
+                                                                   or v == ""), "%P"))
+        e.place(x=2, y=2, width=1, height=1)
+        self._pin_var.trace_add("write", lambda *a: self._pin_changed())
+        self.root.after(60, self._focus_lock)
+        self.root.after(250, self._focus_lock)
+
+    def _focus_lock(self):
+        """Make sure keystrokes reach the PIN screen (brings the widget to the front first)."""
+        if not self.locked or not getattr(self, "_pin_entry", None):
+            return
+        try:
+            if IS_WIN and getattr(self, "my_hwnd", None):
+                user32.SetForegroundWindow(wt.HWND(self.my_hwnd))
+            self.root.focus_force()
+            self._pin_entry.focus_set()
+        except tk.TclError:
+            pass
 
     def _paint_dots(self):
         S = self.S
@@ -6734,43 +6748,37 @@ class App:
             d.delete("all")
             on = i < len(self._pin_buf)
             d.create_image(0, 0, anchor="nw",
-                           image=aa_shape(S(16), S(16), S(8), BLUE if on else "#39404c", bg))
+                           image=aa_shape(S(18), S(18), S(9), BLUE if on else "#39404c", bg))
 
-    def _pin_key(self, ch):
-        if ch == "⌫":
-            self._pin_buf = self._pin_buf[:-1]
-        elif ch.isdigit() and len(self._pin_buf) < 4:
-            self._pin_buf += ch
+    def _pin_changed(self):
+        self._pin_buf = self._pin_var.get()
         self._paint_dots()
+        if getattr(self, "_lock_msg", None):
+            self._lock_msg.config(text="")
         if len(self._pin_buf) == 4:
-            self.root.after(80, self._check_pin)
+            self.root.after(90, self._check_pin)
 
     def _check_pin(self):
         if pin_verify(self._pin_buf, self.cfg.get("pin", "")):
             self.unlock()
         else:
+            self._pin_var.set("")
             self._pin_buf = ""
             self._paint_dots()
             if getattr(self, "_lock_msg", None):
-                self._lock_msg.config(text="Wrong PIN")
+                self._lock_msg.config(text="Wrong PIN — try again")
+            self._focus_lock()
 
     def unlock(self):
         self.locked = False
         self.last_active = time.time()
+        self._pin_entry = None
         if self.lock_frame:
             try:
                 self.lock_frame.destroy()
             except tk.TclError:
                 pass
             self.lock_frame = None
-
-    def lock_key(self, e):
-        if not self.locked:
-            return
-        if e.keysym == "BackSpace":
-            self._pin_key("⌫")
-        elif e.char and e.char.isdigit():
-            self._pin_key(e.char)
 
     # ---------- exit (Focus lock aware) ----------
     def request_exit(self):

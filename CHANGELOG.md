@@ -1,3 +1,10 @@
+## 2.2.3
+
+- PIN screen is now just the logo, "Enter your PIN" and four dots – no on-screen keypad. You type the
+  PIN on your keyboard.
+- Fixed: typing the PIN didn't work in Graphics mode. The lock now takes keyboard focus (bringing the
+  widget to the front) so your keystrokes always register, glass or not.
+
 ## 2.2.2
 
 - Fixed: in Graphics mode the PIN screen showed no number pad (the glass made the keys see-through).
