@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.2.5"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -3694,7 +3694,12 @@ class PopupMenu:
         t = self.t = tk.Toplevel(app.root)
         t.overrideredirect(True)
         t.attributes("-topmost", True)
-        bgc = "#1c1f26"
+        try:
+            t.attributes("-alpha", 1.0)              # never inherit any see-through look
+        except tk.TclError:
+            pass
+        t._glass = True                              # keep the glassifier from touching the menu
+        bgc = "#20242d" if GRAPHICS else "#1c1f26"
         t.configure(bg=bgc)
         W = S(224)
         rh = S(34)
@@ -5623,11 +5628,14 @@ class App:
         self.set_view(c.get("view", "tasks"))
 
     def icon_btn(self, parent, name, cmd):
-        l = tk.Label(parent, text=G(name), font=F["icon"], fg=SUB, bg=BG, cursor="hand2",
-                     padx=self.S(6), pady=self.S(5))
-        l.pack(side="right", padx=1)
+        # In Graphics mode the gaps around an icon are see-through (click-through), so give each icon a
+        # solid glass pill: the whole button area is then clickable, not just the glyph strokes.
+        base = SURF2 if GRAPHICS else BG
+        l = tk.Label(parent, text=G(name), font=F["icon"], fg=TXT if GRAPHICS else SUB, bg=BG, cursor="hand2",
+                     padx=self.S(7), pady=self.S(6))
+        l.pack(side="right", padx=self.S(2) if GRAPHICS else 1)
         l.bind("<Button-1>", lambda e: cmd())
-        pillify(l, BG, SURF, fg_hover=TXT, radius=self.S(8))
+        pillify(l, base, HOVER if GRAPHICS else SURF, fg_hover=TXT, radius=self.S(9))
         return l
 
     def build_tasks_view(self, parent):
@@ -6469,7 +6477,15 @@ class App:
             if fg not in (h, catcher) and class_name(fg) != "Shell_TrayWnd":
                 self.keep_front(fg, flags)
             return                                    # you're using the widget / its dialogs
-        # another app is active now: our windows that were lifted "on top" go back to normal,
+        # another app is active now -> if a PIN is set, lock like a phone app (WhatsApp-style)
+        if self.cfg.get("pin") and not self.locked and not getattr(self, "_quitting", False) \
+                and class_name(fg) != "Shell_TrayWnd":
+            self._pending_lock = True
+            try:
+                self.root.after(10, self._switch_lock)
+            except tk.TclError:
+                pass
+        # our windows that were lifted "on top" go back to normal,
         # so Settings / Calendar never float over your browser or other apps
         for w in list(self._lifted):
             self._lifted.discard(w)
@@ -6700,6 +6716,11 @@ class App:
                 self.last_active = now
 
     # ---------- PIN lock ----------
+    def _switch_lock(self):
+        if getattr(self, "_pending_lock", False) and not self.locked:
+            self._pending_lock = False
+            self.lock()
+
     def lock(self, startup=False):
         if self.locked or not self.cfg.get("pin"):
             return
@@ -6724,7 +6745,9 @@ class App:
             except tk.TclError:
                 pass
         self._pin_buf = ""
-        LB = "#111318"                                  # solid lock screen (never glass)
+        # Graphics mode: glass lock screen (the root's own acrylic shows through, blurred desktop).
+        # Otherwise: a solid dark panel. Either way the task list behind is hidden.
+        LB = KEY if GRAPHICS else "#111318"
         f = self.lock_frame = tk.Frame(self.root, bg=LB)
         f.place(x=0, y=0, relwidth=1, relheight=1)
         f.lift()

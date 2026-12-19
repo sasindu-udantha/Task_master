@@ -1,3 +1,13 @@
+## 2.2.5
+
+- Auto-lock on switch: when a PIN is set, Task Master now locks the moment you move to another app
+  (like a phone app), as well as after being idle.
+- Graphics mode: the header icons (⋯, calendar, clock, list) are now solid glass buttons, so the whole
+  button is clickable – no more hunting for the exact spot.
+- Graphics mode: the ⋯ menu is fully solid and readable again (it was washed-out / see-through).
+- Graphics mode: the PIN lock screen is now glass to match the rest of the app (was a flat black panel);
+  it still hides your tasks behind it.
+
 ## 2.2.4
 
 - Fixed: typing the PIN on the keyboard did nothing. Moving the mouse over the widget moved keyboard
