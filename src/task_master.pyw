@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.5"
+APP_VERSION = "2.2.6"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -1483,6 +1483,10 @@ class GlassBack:
             self.t.deiconify()
             self.t.update_idletasks()
             self._cache()
+            try:
+                round_corners(self.t)
+            except Exception:
+                pass
             self.t.after(30, self.z)
         except tk.TclError:
             pass
@@ -3857,7 +3861,7 @@ class SettingsWin:
         f.pack(fill="x", padx=S(24), pady=(S(10), 0))
         return f
 
-    def row(self, card, label, desc=None, first=False):
+    def row(self, card, label, desc=None, first=False, badge=None):
         """A line inside a card: text on the left, returns the frame for the control on the right."""
         S = self.app.S
         if not first:
@@ -3866,7 +3870,15 @@ class SettingsWin:
         r.pack(fill="x", padx=S(16), pady=S(11))
         left = tk.Frame(r, bg=SURF)
         left.pack(side="left", fill="x", expand=True)
-        tk.Label(left, text=label, font=F["body"], fg=TXT, bg=SURF, anchor="w").pack(fill="x")
+        if badge:
+            lh = tk.Frame(left, bg=SURF)
+            lh.pack(fill="x")
+            tk.Label(lh, text=label, font=F["body"], fg=TXT, bg=SURF, anchor="w").pack(side="left")
+            bd = tk.Label(lh, text=badge, font=F["tiny_b"], fg="#2a1a00", bg=AMBER, padx=S(6), pady=S(1))
+            bd.pack(side="left", padx=(S(8), 0))
+            pillify(bd, AMBER, AMBER, radius=S(6))
+        else:
+            tk.Label(left, text=label, font=F["body"], fg=TXT, bg=SURF, anchor="w").pack(fill="x")
         if desc:
             tk.Label(left, text=desc, font=F["tiny"], fg=SUB, bg=SURF, anchor="w", justify="left",
                      wraplength=S(300)).pack(fill="x", pady=(S(1), 0))
@@ -3905,6 +3917,7 @@ class SettingsWin:
                    "account, so you see them on your phone and on the web. Changes made there come back here.")
         self.gbox = self.card()
         self.render_google()
+        self.focus_lock_card("account")
 
     def render_google(self):
         app, S = self.app, self.app.S
@@ -3982,7 +3995,7 @@ class SettingsWin:
         k = self.card()
         r = self.row(k, "Graphics mode", "Liquid-glass look: the whole app is frosted glass over your desktop, with a "
                      "hint of your wallpaper's colour. Uses a little GPU. Off = full performance mode. "
-                     "Task Master restarts to apply.", first=True)
+                     "Task Master restarts to apply.", first=True, badge="BETA")
         Toggle(r, app, GRAPHICS, lambda v: (app.set_cfg("graphics", v), app.root.after(400, app.restart)),
                SURF).pack()
         k = self.card()
@@ -4087,18 +4100,22 @@ class SettingsWin:
         self.button(r, "Restart", app.restart)
         self.toggle(k, "Show Exit in the menu", "menu_exit",
                     "Turn off to close Task Master only from its taskbar tray icon")
+
+    def focus_lock_card(self, page):
+        app = self.app
         k = self.card()
         on = bool(app.cfg.get("hard_close"))
         r = self.row(k, "Focus lock (hard close)",
                      "ON \u2014 closing needs three 20-character codes; a guardian re-opens Task Master"
-                     if on else "Make Task Master very hard to close, to help you stay on task", first=True)
+                     if on else "Make Task Master very hard to close, to help you stay on task",
+                     first=True, badge="BETA")
         if on:
             self.button(r, "Turn off", lambda: HardCloseChallenge(
                 app, verb="turn Focus lock off",
-                on_pass=lambda: (app.disable_hard_close(), self.show("about"))), fg=RED)
+                on_pass=lambda: (app.disable_hard_close(), self.show(page))), fg=RED)
         else:
             self.button(r, "Turn on", lambda: HardCloseAgree(
-                app, on_agree=lambda: (app.enable_hard_close(), self.show("about"))), AMBER, "#ffb93a", "#2a1a00")
+                app, on_agree=lambda: (app.enable_hard_close(), self.show(page))), AMBER, "#ffb93a", "#2a1a00")
 
 
 # ----------------------------------------------------------------------------
@@ -5556,8 +5573,7 @@ class App:
         self.root.bind_class("Toplevel", "<Map>",
                              lambda e: e.widget is e.widget.winfo_toplevel() and
                              set_capture_hidden(e.widget, self.cfg.get("hide_capture")), add="+")
-        if GRAPHICS:
-            self.root.bind_class("Toplevel", "<Map>", self._glassify, add="+")
+        # (secondary windows stay solid in Graphics mode, so they're always readable and in front)
         self.root.after(500, self.apply_capture)
 
     def S(self, v):
@@ -6583,6 +6599,9 @@ class App:
 
     # ---------- drag ----------
     def glass_press(self, e):
+        if self.locked:
+            self._focus_lock(force=True)     # one click -> ready to type the PIN (Graphics mode)
+            return
         self.grab_focus()
         self.drag_start(e)
 

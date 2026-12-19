@@ -1,3 +1,14 @@
+## 2.2.6
+
+- Graphics mode: Settings, Calendar and dialogs no longer slip behind the widget – they stay solid
+  and always in front. (Only the widget itself and its lock screen are glass.)
+- Graphics mode: a single click on the locked widget now takes keyboard focus, so you can type the PIN
+  straight away.
+- Graphics mode: removed a faint strip showing under the widget (the click-catcher now has rounded
+  corners to match).
+- "Graphics mode" and "Focus lock" are now tagged BETA.
+- Focus lock moved onto the main Settings page so it's easy to find.
+
 ## 2.2.5
 
 - Auto-lock on switch: when a PIN is set, Task Master now locks the moment you move to another app
