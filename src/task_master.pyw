@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.7"
+APP_VERSION = "2.2.8"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -5284,6 +5284,133 @@ class TrayIcon:
             pass
 
 
+DEV_PASS = "6969"
+
+
+class DevPanel:
+    """Hidden developer panel (F9), gated by a password. Lets the owner recover: unlock the app,
+    turn the PIN lock off, or switch Focus lock off without the usual challenge."""
+    def __init__(self, app):
+        self.app = app
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 Developer")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        t.resizable(False, False)
+        t.attributes("-topmost", True)
+        self.body = tk.Frame(t, bg=BG)
+        self.body.pack(fill="both", expand=True, padx=S(26), pady=S(26))
+        self._gate()
+        t.bind("<Escape>", lambda e: t.destroy())
+        t.update_idletasks()
+        self._center()
+        t.lift()
+        t.focus_force()
+        t.grab_set()
+        if IS_WIN and getattr(app, "my_hwnd", None):
+            try:
+                force_foreground(t.winfo_id())
+            except Exception:
+                pass
+
+    def _center(self):
+        t = self.t
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"{w}x{h}+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
+
+    def _clear(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+
+    def _gate(self):
+        S = self.app.S
+        self._clear()
+        lg = self.app.logo_img(38)
+        if lg:
+            self._lg = lg
+            tk.Label(self.body, image=lg, bg=BG).pack()
+        tk.Label(self.body, text="Developer", font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
+        tk.Label(self.body, text="Enter the developer password.", font=F["small"], fg=SUB, bg=BG).pack()
+        cell = tk.Frame(self.body, bg=SURF2, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
+        cell.pack(pady=S(16))
+        big = tkfont.Font(font=F["h1"]); big.configure(size=S(16))
+        self.pw = tk.Entry(cell, show="\u25cf", font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
+                           relief="flat", bd=0, justify="center", width=10)
+        self.pw.pack(padx=S(14), pady=S(9))
+        self.pw.focus_set()
+        self.msg = tk.Label(self.body, text="", font=F["tiny"], fg=RED, bg=BG)
+        self.msg.pack()
+        b = tk.Label(self.body, text="Unlock", font=F["semi"], bg=BLUE, fg="white", padx=S(24), pady=S(9),
+                     cursor="hand2")
+        b.pack(pady=(S(12), 0))
+        b.bind("<Button-1>", lambda e: self._check())
+        pillify(b, BLUE, "#6a9dff", radius=S(9))
+        self.pw.bind("<Return>", lambda e: self._check())
+
+    def _check(self):
+        if self.pw.get() == DEV_PASS:
+            self._options()
+        else:
+            self.msg.config(text="Wrong password")
+            self.pw.delete(0, "end")
+
+    def _options(self):
+        app, S = self.app, self.app.S
+        self._clear()
+        tk.Label(self.body, text="Developer options", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
+        tk.Label(self.body, text="Recovery controls \u2014 use with care.", font=F["small"], fg=SUB,
+                 bg=BG).pack(anchor="w", pady=(S(2), S(14)))
+
+        def action(label, desc, fn, danger=False):
+            card = tk.Frame(self.body, bg=SURF)
+            card.pack(fill="x", pady=S(5))
+            left = tk.Frame(card, bg=SURF)
+            left.pack(side="left", fill="x", expand=True, padx=S(14), pady=S(10))
+            tk.Label(left, text=label, font=F["body"], fg=TXT, bg=SURF, anchor="w").pack(fill="x")
+            tk.Label(left, text=desc, font=F["tiny"], fg=SUB, bg=SURF, anchor="w",
+                     wraplength=S(300), justify="left").pack(fill="x")
+            btn = tk.Label(card, text="Run", font=F["semi"], bg=RED if danger else SURF2,
+                           fg="white" if danger else TXT, padx=S(16), pady=S(7), cursor="hand2")
+            btn.pack(side="right", padx=S(12))
+            btn.bind("<Button-1>", lambda e, fn=fn: self._run(fn))
+            pillify(btn, RED if danger else SURF2, "#ff5a5a" if danger else HOVER, radius=S(8))
+
+        action("Unlock now", "Open the app past the PIN lock right now.", self._do_unlock)
+        action("Turn off PIN lock", "Remove the PIN completely (no lock screen any more).", self._do_nopin)
+        action("Disable Focus lock", "Switch Focus lock off and stop the guardian \u2014 no code challenge.",
+               self._do_nohard, danger=True)
+        close = tk.Label(self.body, text="Close", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(8),
+                         cursor="hand2")
+        close.pack(pady=(S(14), 0))
+        close.bind("<Button-1>", lambda e: self.t.destroy())
+        pillify(close, SURF2, HOVER, radius=S(8))
+        self.ok = tk.Label(self.body, text="", font=F["tiny"], fg=GREEN, bg=BG)
+        self.ok.pack(pady=(S(8), 0))
+        self._center()
+
+    def _run(self, fn):
+        try:
+            fn()
+            self.ok.config(text="Done \u2714")
+        except Exception:
+            log("devpanel: " + traceback.format_exc())
+            self.ok.config(text="Error (see log)", fg=RED)
+
+    def _do_unlock(self):
+        if self.app.locked:
+            self.app.unlock()
+
+    def _do_nopin(self):
+        self.app.set_cfg("pin", "")
+        if self.app.locked:
+            self.app.unlock()
+
+    def _do_nohard(self):
+        self.app.disable_hard_close()
+
+
 class PinDialog:
     """Set, change or remove the PIN. mode: "set" | "change" | "remove"."""
     def __init__(self, app, mode="set", on_done=None):
@@ -5576,6 +5703,7 @@ class App:
         set_low_priority()
         self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
         self.root.bind("<Key>", self._lock_keypress, add="+")    # PIN typing (window level)
+        self.root.bind("<F9>", lambda e: self.open_dev(), add="+")   # hidden developer panel
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
         self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
@@ -6240,6 +6368,13 @@ class App:
             except tk.TclError:
                 pass
         self.cal_wins = [CalendarWin(self)]
+
+    def open_dev(self):
+        if getattr(self, "_dev", None) and self._dev.t.winfo_exists():
+            self._dev.t.lift(); self._dev.t.focus_force(); return
+        if IS_WIN and getattr(self, "my_hwnd", None):
+            force_foreground(self.my_hwnd)
+        self._dev = DevPanel(self)
 
     def open_settings(self):
         sw = getattr(self, "settings_win", None)

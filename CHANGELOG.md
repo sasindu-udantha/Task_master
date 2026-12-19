@@ -1,3 +1,9 @@
+## 2.2.8
+
+- Developer panel: press F9 (works even while the PIN lock is on) and enter the developer password to
+  open it. From there you can unlock the app, turn the PIN lock off, or switch Focus lock off without
+  the code challenge – a safe recovery hatch for the owner.
+
 ## 2.2.7
 
 - Nicer "Set / Change PIN" dialog: centred layout with the logo, larger PIN boxes with a highlight,
