@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -134,6 +134,11 @@ if IS_WIN:
     user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
     user32.GetWindow.restype = wt.HWND
     user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    user32.BringWindowToTop.argtypes = [wt.HWND]
+    user32.SetFocus.argtypes = [wt.HWND]
+    user32.SetFocus.restype = wt.HWND
+    kernel32.GetCurrentThreadId.restype = wt.DWORD
     user32.GetWindowLongW.restype = ctypes.c_long
 
 
@@ -146,6 +151,31 @@ def idle_seconds():
     if not user32.GetLastInputInfo(ctypes.byref(lii)):
         return 0.0
     return ((kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def force_foreground(hwnd):
+    """Make a borderless (overrideredirect) window the active window so it receives keyboard input.
+    Plain SetForegroundWindow is refused by Windows unless we briefly attach to the foreground
+    thread's input queue — the documented way to take focus reliably."""
+    if not IS_WIN or not hwnd:
+        return
+    try:
+        hwnd = wt.HWND(hwnd)
+        fg = user32.GetForegroundWindow()
+        my_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if fg_tid and fg_tid != my_tid:
+            user32.AttachThreadInput(my_tid, fg_tid, True)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+            user32.AttachThreadInput(my_tid, fg_tid, False)
+        else:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+    except Exception:
+        log("force_foreground: " + traceback.format_exc())
 
 
 _pid_cache = {}
@@ -5498,6 +5528,7 @@ class App:
             self.root.after(90000 if "--startup" in sys.argv else 30000, lambda: self.updater.check(False))
         set_low_priority()
         self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
+        self.root.bind("<Key>", self._lock_keypress, add="+")    # PIN typing (window level)
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
         self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
@@ -6209,7 +6240,7 @@ class App:
             if self.cfg.get("pin_mode") != "top":
                 self.root.after(200, self.push_bottom)
             if self.locked:
-                self.root.after(250, self._focus_lock)
+                self.root.after(250, lambda: self._focus_lock(force=True))
 
     def restart(self):
         """Start a fresh copy of Task Master, then close this one."""
@@ -6717,29 +6748,53 @@ class App:
         self._paint_dots()
         self._lock_msg = tk.Label(box, text="", font=F["small"], fg=RED, bg=LB)
         self._lock_msg.pack(pady=(S(6), 0))
-        # a hidden entry is the keyboard sink (reliable focus, even in Graphics mode)
-        self._pin_var = tk.StringVar()
-        e = self._pin_entry = tk.Entry(f, textvariable=self._pin_var, bg=LB, fg=LB, insertbackground=LB,
-                                       relief="flat", bd=0, width=1,
-                                       validate="key",
-                                       validatecommand=(f.register(lambda v: v.isdigit() and len(v) <= 4
-                                                                   or v == ""), "%P"))
-        e.place(x=2, y=2, width=1, height=1)
-        self._pin_var.trace_add("write", lambda *a: self._pin_changed())
-        self.root.after(60, self._focus_lock)
-        self.root.after(250, self._focus_lock)
+        # clicking anywhere on the lock screen makes it ready for typing
+        for w in [f, box] + list(box.winfo_children()) + list(dots.winfo_children()):
+            w.bind("<Button-1>", lambda e: self._focus_lock(force=True), add="+")
+        self.root.after(80, self._focus_lock)
 
-    def _focus_lock(self):
-        """Make sure keystrokes reach the PIN screen (brings the widget to the front first)."""
-        if not self.locked or not getattr(self, "_pin_entry", None):
+    def _focus_lock(self, force=False):
+        """Give the widget keyboard focus for the PIN. Keys are caught on the widget window itself,
+        so any part of it having focus is enough. Only takes focus from another app when you asked
+        for it (click on the lock screen / show from the tray) - never on an automatic lock."""
+        if not self.locked:
             return
         try:
             if IS_WIN and getattr(self, "my_hwnd", None):
-                user32.SetForegroundWindow(wt.HWND(self.my_hwnd))
+                if force:
+                    force_foreground(self.my_hwnd)
+                else:
+                    fg = user32.GetForegroundWindow()
+                    pid = wt.DWORD()
+                    if fg:
+                        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+                    if fg and pid.value != os.getpid() and \
+                            class_name(fg) not in ("Progman", "WorkerW", "Shell_TrayWnd"):
+                        return                    # you're working in another app: don't steal focus
             self.root.focus_force()
-            self._pin_entry.focus_set()
         except tk.TclError:
             pass
+
+    def _lock_keypress(self, e):
+        """Bound on the widget window (tag "."), so it works whichever part of the widget has focus."""
+        if not self.locked:
+            return None
+        ks = e.keysym
+        digit = None
+        if e.char and e.char.isdigit():
+            digit = e.char
+        elif ks.startswith("KP_") and ks[3:].isdigit():          # number pad
+            digit = ks[3:]
+        if ks in ("BackSpace", "Delete"):
+            self._pin_buf = self._pin_buf[:-1]
+        elif ks == "Escape":
+            self._pin_buf = ""
+        elif digit is not None and len(self._pin_buf) < 4:
+            self._pin_buf += digit
+        else:
+            return "break"
+        self._pin_changed()
+        return "break"
 
     def _paint_dots(self):
         S = self.S
@@ -6751,7 +6806,6 @@ class App:
                            image=aa_shape(S(18), S(18), S(9), BLUE if on else "#39404c", bg))
 
     def _pin_changed(self):
-        self._pin_buf = self._pin_var.get()
         self._paint_dots()
         if getattr(self, "_lock_msg", None):
             self._lock_msg.config(text="")
@@ -6759,20 +6813,20 @@ class App:
             self.root.after(90, self._check_pin)
 
     def _check_pin(self):
+        if not self.locked or len(self._pin_buf) != 4:
+            return
         if pin_verify(self._pin_buf, self.cfg.get("pin", "")):
             self.unlock()
         else:
-            self._pin_var.set("")
             self._pin_buf = ""
             self._paint_dots()
             if getattr(self, "_lock_msg", None):
-                self._lock_msg.config(text="Wrong PIN — try again")
-            self._focus_lock()
+                self._lock_msg.config(text="Wrong PIN \u2014 try again")
 
     def unlock(self):
         self.locked = False
         self.last_active = time.time()
-        self._pin_entry = None
+        self._pin_buf = ""
         if self.lock_frame:
             try:
                 self.lock_frame.destroy()

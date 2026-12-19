@@ -1,3 +1,12 @@
+## 2.2.4
+
+- Fixed: typing the PIN on the keyboard did nothing. Moving the mouse over the widget moved keyboard
+  focus away from the hidden PIN box, so keystrokes were lost. The PIN is now read on the widget window
+  itself, so typing works whichever part of the widget has focus. Number-pad keys work too, Backspace
+  deletes a digit and Esc clears.
+- An automatic (idle) lock never takes keyboard focus away from the app you're working in; clicking the
+  lock screen or opening Task Master from the tray makes it ready for typing.
+
 ## 2.2.3
 
 - PIN screen is now just the logo, "Enter your PIN" and four dots – no on-screen keypad. You type the
