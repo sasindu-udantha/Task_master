@@ -1,3 +1,10 @@
+## 2.2.7
+
+- Nicer "Set / Change PIN" dialog: centred layout with the logo, larger PIN boxes with a highlight,
+  and clearer spacing.
+- Graphics mode: Task Master no longer shows up in the taskbar / Alt-Tab (the widget and its helper
+  window are kept out of it).
+
 ## 2.2.6
 
 - Graphics mode: Settings, Calendar and dialogs no longer slip behind the widget – they stay solid

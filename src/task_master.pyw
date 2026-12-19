@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.6"
+APP_VERSION = "2.2.7"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -134,12 +134,28 @@ if IS_WIN:
     user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
     user32.GetWindow.restype = wt.HWND
     user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
     user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
     user32.BringWindowToTop.argtypes = [wt.HWND]
     user32.SetFocus.argtypes = [wt.HWND]
     user32.SetFocus.restype = wt.HWND
     kernel32.GetCurrentThreadId.restype = wt.DWORD
     user32.GetWindowLongW.restype = ctypes.c_long
+
+
+def no_taskbar(hwnd):
+    """Keep a window out of the taskbar and Alt-Tab (WS_EX_TOOLWINDOW)."""
+    if not IS_WIN or not hwnd:
+        return
+    try:
+        GWL_EXSTYLE = -20
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new = (ex | 0x80) & ~0x40000           # + WS_EX_TOOLWINDOW, - WS_EX_APPWINDOW
+        if new != ex:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new)
+    except Exception:
+        log("no_taskbar: " + traceback.format_exc())
 
 
 def idle_seconds():
@@ -1483,6 +1499,8 @@ class GlassBack:
             self.t.deiconify()
             self.t.update_idletasks()
             self._cache()
+            if self._hw[1]:
+                no_taskbar(self._hw[1])
             try:
                 round_corners(self.t)
             except Exception:
@@ -5276,42 +5294,49 @@ class PinDialog:
         t.configure(bg=BG)
         dark_titlebar(t)
         t.resizable(False, False)
-        pad = S(22)
+        PAD = S(28)
+        wrap = tk.Frame(t, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=PAD, pady=PAD)
+        lg = app.logo_img(40)
+        if lg:
+            self._lg = lg
+            tk.Label(wrap, image=lg, bg=BG).pack()
         titles = {"set": "Set a PIN", "change": "Change your PIN", "remove": "Remove the PIN"}
-        tk.Label(t, text=titles[mode], font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad, pady=(pad, S(2)))
-        tk.Label(t, text="Use 4 digits. Your data stays locked until the PIN is typed.",
-                 font=F["small"], fg=SUB, bg=BG, wraplength=S(320), justify="left").pack(anchor="w", padx=pad)
+        tk.Label(wrap, text=titles[mode], font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
+        tk.Label(wrap, text="4 digits. Your tasks stay hidden until the PIN is typed.",
+                 font=F["small"], fg=SUB, bg=BG, wraplength=S(320), justify="center").pack()
         self.entries = {}
         rows = {"set": [("new", "New PIN"), ("confirm", "Repeat PIN")],
                 "change": [("cur", "Current PIN"), ("new", "New PIN"), ("confirm", "Repeat PIN")],
                 "remove": [("cur", "Current PIN")]}[mode]
-        box = tk.Frame(t, bg=BG)
-        box.pack(fill="x", padx=pad, pady=S(12))
+        big = tkfont.Font(font=F["h1"]); big.configure(size=S(17))
+        vc = (t.register(lambda v: (v.isdigit() and len(v) <= 4) or v == ""), "%P")
         for key, label in rows:
-            tk.Label(box, text=label, font=F["small"], fg=SUB, bg=BG).pack(anchor="w", pady=(S(6), S(2)))
-            e = tk.Entry(box, show="\u25cf", font=F["semi"], bg=SURF2, fg=TXT, insertbackground=TXT,
-                         relief="flat", justify="center", width=10)
-            e.pack(ipady=S(6))
-            e.configure(validate="key",
-                        validatecommand=(t.register(lambda v: v.isdigit() and len(v) <= 4 or v == ""), "%P"))
+            tk.Label(wrap, text=label, font=F["tiny_b"], fg=SUB, bg=BG).pack(pady=(S(16), S(5)))
+            cell = tk.Frame(wrap, bg=SURF2, highlightthickness=1, highlightbackground=BORDER,
+                            highlightcolor=BLUE)
+            cell.pack()
+            e = tk.Entry(cell, show="\u25cf", font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
+                         relief="flat", bd=0, justify="center", width=8, validate="key", validatecommand=vc)
+            e.pack(padx=S(14), pady=S(9))
             self.entries[key] = e
-        self.msg = tk.Label(t, text="", font=F["tiny"], fg=RED, bg=BG)
-        self.msg.pack(anchor="w", padx=pad)
-        br = tk.Frame(t, bg=BG)
-        br.pack(fill="x", padx=pad, pady=(S(10), pad))
-        ok = tk.Label(br, text="Save", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8), cursor="hand2")
+        self.msg = tk.Label(wrap, text="", font=F["tiny"], fg=RED, bg=BG)
+        self.msg.pack(pady=(S(10), 0))
+        br = tk.Frame(wrap, bg=BG)
+        br.pack(fill="x", pady=(S(16), 0))
+        ok = tk.Label(br, text="Save", font=F["semi"], bg=BLUE, fg="white", padx=S(22), pady=S(9), cursor="hand2")
         ok.pack(side="right")
         ok.bind("<Button-1>", lambda e: self.save())
-        pillify(ok, BLUE, "#6a9dff", radius=S(8))
-        no = tk.Label(br, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(16), pady=S(8), cursor="hand2")
+        pillify(ok, BLUE, "#6a9dff", radius=S(9))
+        no = tk.Label(br, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(9), cursor="hand2")
         no.pack(side="right", padx=S(8))
         no.bind("<Button-1>", lambda e: t.destroy())
-        pillify(no, SURF2, HOVER, radius=S(8))
+        pillify(no, SURF2, HOVER, radius=S(9))
         rows and self.entries[rows[0][0]].focus_set()
         t.bind("<Return>", lambda e: self.save())
         t.update_idletasks()
         w, h = t.winfo_reqwidth(), t.winfo_reqheight()
-        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
+        t.geometry(f"{w}x{h}+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
         t.lift(); t.focus_force(); t.grab_set()
 
     def save(self):
@@ -6442,6 +6467,9 @@ class App:
         mode = self.cfg.get("pin_mode", "desktop")
         h = self.hwnd()
         self.my_hwnd = h
+        if not getattr(self, "_no_tb", False) and h:
+            no_taskbar(h)
+            self._no_tb = True
         try:
             self.root.attributes("-topmost", mode == "top")
         except tk.TclError:
