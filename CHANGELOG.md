@@ -1,3 +1,13 @@
+## 2.3.5
+
+- **Fixed: tasks doubled after signing out of Google and back in.** Signing out used to forget every
+  task's link to Google Calendar, so the next sign-in created a second "Task Master" calendar and
+  brought your main-calendar events back as extra copies. Now signing in again with the same account
+  carries on with the same calendar, and nothing is copied twice. Signing in with a different account
+  still starts fresh. The extra copies left by older versions are removed automatically.
+- If the "Task Master" calendar is deleted in Google Calendar, Task Master now creates it again and
+  puts **all** your tasks back in it (before, only tasks changed since then went back).
+
 ## 2.3.4
 
 - **Every window opens in the middle of your screen** – Settings, Calendar, app / website details, Set

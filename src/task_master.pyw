@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.3.4"
+APP_VERSION = "2.3.5"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -827,6 +827,9 @@ class Store:
         for col in ("media_secs", "busy_secs"):
             if col not in dcols:
                 self.db.execute(f"ALTER TABLE daily ADD COLUMN {col} REAL DEFAULT 0")
+        # 2.3.4 and older cleared every task's Google link when you signed out, so main-calendar events
+        # came back as second copies after signing in again: drop the unlinked copies (Google has them)
+        self.db.execute("DELETE FROM tasks WHERE gcal='primary' AND gid IS NULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS hour_state(day TEXT, hour INTEGER, media REAL DEFAULT 0, "
                         "busy REAL DEFAULT 0, PRIMARY KEY(day, hour))")
         self.db.commit()
@@ -5060,15 +5063,22 @@ class GoogleSync:
 
     def logout(self):
         tok = self.state.get("refresh_token")
+        email = (self.state.get("email") or "").lower()
+        # Remember which calendar belongs to this account and keep the tasks linked to it, so signing
+        # in again with the same account carries on where it left off. (Clearing the links here made a
+        # second "Task Master" calendar and doubled every task on the next sign-in.)
+        if email:
+            cals = dict(self.app.cfg.get("google_cals") or {})
+            if self.state.get("cal_id"):
+                cals[email] = self.state["cal_id"]
+            self.app.cfg["google_cals"] = cals
+            self.app.cfg["google_last_email"] = email
+            save_cfg(self.app.cfg)
         self.state, self.photo = {}, None
         try:
             os.remove(TOKEN_PATH)
         except OSError:
             pass
-        st = self.app.store
-        st.db.execute("UPDATE tasks SET gid=NULL, gupdated=NULL, dirty=1")
-        st.db.execute("DELETE FROM gdeleted")
-        st.db.commit()
         self.status = "Signed out"
         if tok:
             threading.Thread(target=lambda: http_json("https://oauth2.googleapis.com/revoke", "POST",
@@ -5176,6 +5186,7 @@ class GoogleSync:
                 state["cal_id"] = cal
                 state.pop("sync_token", None)
                 res["full"] = True
+                res["new_cal"] = True
             base = f"{GCAL}/calendars/{quote(cal, safe='')}/events"
             main_ok = EVENTS_SCOPE in (state.get("scope") or "")
             pbase = f"{GCAL}/calendars/primary/events"
@@ -5292,7 +5303,20 @@ class GoogleSync:
         elif kind == "login_ok":
             _, tok, info, pic = msg
             self.login_busy = False
-            old_cal = self.state.get("cal_id") if self.state.get("email") == info.get("email") else None
+            email = (info.get("email") or "").lower()
+            prev = (self.state.get("email") or app.cfg.get("google_last_email") or "").lower()
+            if self.state.get("cal_id") and prev == email:
+                old_cal = self.state.get("cal_id")
+            else:
+                old_cal = (app.cfg.get("google_cals") or {}).get(email)
+            if prev and prev != email:
+                # another Google account: its calendars are different, so link everything afresh
+                st.db.execute("UPDATE tasks SET gid=NULL, gupdated=NULL, dirty=1 WHERE gcal IS NULL")
+                st.db.execute("DELETE FROM tasks WHERE gcal='primary'")      # the old account's own events
+                st.db.execute("DELETE FROM gdeleted")
+                st.db.commit()
+            app.cfg["google_last_email"] = email
+            save_cfg(app.cfg)
             self.state = {"refresh_token": tok["refresh_token"], "access_token": tok["access_token"],
                           "scope": tok.get("scope", ""),
                           "expires": time.time() + int(tok.get("expires_in", 3600)),
@@ -5374,6 +5398,14 @@ class GoogleSync:
         st = self.app.store
         db = st.db
         changed = False
+        if res.get("new_cal"):
+            # a fresh "Task Master" calendar: tasks not sent in this round go in on the next one
+            sent = [tid for tid, _, _, _ in res["pushed"]]
+            q = "UPDATE tasks SET gid=NULL, gupdated=NULL, dirty=1 WHERE gcal IS NULL"
+            if sent:
+                q += f" AND id NOT IN ({','.join('?' * len(sent))})"
+            db.execute(q, sent)
+            db.execute("DELETE FROM gdeleted WHERE gcal IS NULL")
         for gid in res["deleted"]:
             db.execute("DELETE FROM gdeleted WHERE gid=?", (gid,))
         for tid, gid, upd, lup in res["pushed"]:
