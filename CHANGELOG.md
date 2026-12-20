@@ -1,3 +1,10 @@
+## 2.3.1
+
+- **Update check works even when GitHub's API says "too many requests".** The API allows only 60
+  checks an hour per internet address, and on mobile data / shared connections many people share one
+  address, so Task Master often showed "Couldn't reach GitHub". It now falls back to reading the
+  release page (no limit), and still only installs an update whose SHA-256 checksum matches.
+
 ## 2.3.0
 
 A clearer screen-time page, smarter activity detection, cleaner and safer internals.

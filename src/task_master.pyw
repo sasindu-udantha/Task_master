@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -5401,12 +5401,47 @@ class Updater:
         self.last = time.time()
         threading.Thread(target=self._worker, args=(manual,), daemon=True).start()
 
+    @staticmethod
+    def _latest_from_page():
+        """Newest version without the GitHub API: github.com/<repo>/releases/latest redirects to the
+        newest release's page (.../releases/tag/vX.Y.Z). The API allows only 60 checks an hour per
+        internet address, and many homes share one address (mobile data / CGNAT), so it often says no."""
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        req = urllib.request.Request(f"https://github.com/{GITHUB_REPO}/releases/latest", method="HEAD",
+                                     headers={"User-Agent": f"TaskMaster/{APP_VERSION}"})
+        loc = ""
+        try:
+            urllib.request.build_opener(NoRedirect).open(req, timeout=15).close()
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") or ""
+        m = re.search(r"/releases/tag/v?([0-9][0-9A-Za-z.\-]*)$", loc)
+        return m.group(1) if m else None
+
     def _worker(self, manual):
         try:
             code, rel = http_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
                                   headers={"Accept": "application/vnd.github+json"}, timeout=15)
+            if code == 404:
+                self.q.put(("none", manual, "No releases yet."))
+                return
             if code != 200 or not rel:
-                self.q.put(("none", manual, "Couldn't reach GitHub." if code != 404 else "No releases yet."))
+                # API refused (usually its hourly limit): read the release page instead
+                ver = self._latest_from_page()
+                if not ver:
+                    self.q.put(("none", manual, "GitHub is busy right now \u2014 try again in an hour."
+                                if code in (403, 429) else "Couldn't reach GitHub."))
+                    return
+                if vtuple(ver) > vtuple(APP_VERSION):
+                    base = f"https://github.com/{GITHUB_REPO}/releases"
+                    self.q.put(("found", manual, {"version": ver, "notes": "", "size": 0,
+                                                  "url": f"{base}/download/v{ver}/TaskMaster-Setup-{ver}.exe",
+                                                  "name": f"TaskMaster-Setup-{ver}.exe",
+                                                  "sums": f"{base}/download/v{ver}/SHA256SUMS.txt",
+                                                  "page": f"{base}/tag/v{ver}"}))
+                else:
+                    self.q.put(("none", manual, f"You have the latest version ({APP_VERSION})."))
                 return
             ver = (rel.get("tag_name") or "").lstrip("vV")
             setup = next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".exe")), None)
