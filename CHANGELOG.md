@@ -1,3 +1,10 @@
+## 2.3.4
+
+- **Every window opens in the middle of your screen** – Settings, Calendar, app / website details, Set
+  PIN, Focus lock and all other dialogs. Before, some opened in a corner (details had no position at
+  all). With two monitors they open on the screen you're using (where the mouse is), and a window
+  that's too big for that screen is shrunk to fit.
+
 ## 2.3.3
 
 - **Forgot your PIN? – new reset.** On the lock screen choose "Forgot your PIN?" and request a reset.

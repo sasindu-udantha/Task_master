@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.3.4"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -295,10 +295,50 @@ class Dialog(tk.Toplevel):
         try:
             if not self.winfo_exists():
                 return
+            center_window(self)
             dark_titlebar(self)
             self.attributes("-alpha", 1.0)
         except tk.TclError:
             pass
+
+
+def monitor_work_area(x, y, win=None):
+    """(left, top, right, bottom) of the work area (screen minus taskbar) of the monitor at x, y."""
+    if IS_WIN:
+        try:
+            pt = wt.POINT(int(x), int(y))
+            user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+            user32.MonitorFromPoint.restype = wt.HANDLE
+            mon = user32.MonitorFromPoint(pt, 2)               # MONITOR_DEFAULTTONEAREST
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(mi)
+            if mon and user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                r = mi.rcWork
+                return r.left, r.top, r.right, r.bottom
+        except Exception:
+            pass
+    sw, sh = (win.winfo_screenwidth(), win.winfo_screenheight()) if win else (1920, 1080)
+    return 0, 0, sw, sh - 40
+
+
+def center_window(win):
+    """Put a window in the middle of the screen you're using (the one with the mouse pointer),
+    a little above centre, and keep it fully on that screen."""
+    try:
+        win.update_idletasks()
+        px, py = win.winfo_pointerxy()
+        l, t, r, b = monitor_work_area(px, py, win)
+        w = win.winfo_width() if win.winfo_width() > 1 else win.winfo_reqwidth()
+        h = win.winfo_height() if win.winfo_height() > 1 else win.winfo_reqheight()
+        fit_w, fit_h = min(w, r - l - 20), min(h, b - t - 20)
+        x = l + (r - l - fit_w) // 2
+        y = t + max(10, (b - t - fit_h) // 2 - (b - t) // 20)
+        if (fit_w, fit_h) != (w, h):
+            win.geometry(f"{fit_w}x{fit_h}+{x}+{y}")        # too big for this screen: shrink to fit
+        else:
+            win.geometry(f"+{x}+{y}")                      # only move: the window keeps sizing itself
+    except tk.TclError:
+        pass
 
 
 def set_capture_hidden(win, hidden):
