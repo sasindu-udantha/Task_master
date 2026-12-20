@@ -1,3 +1,15 @@
+## 2.3.2
+
+- **No more glitch when a window opens.** Settings, Calendar, details and every dialog now stay
+  invisible until they are fully drawn and in place, then appear in one go – no white flash, no jump,
+  no light title bar turning dark.
+- **Dark title bars everywhere.** Dialogs like Set PIN had a light title bar (Windows reset it when the
+  window was made non-resizable); they're dark now.
+- **Clearer PIN dialog.** The button says what it does – "Save PIN", "Change PIN", or a red "Remove
+  PIN" – with a short explanation for each. Rounded boxes, the cursor jumps to the next box after 4
+  digits, Enter saves, Esc closes, and a wrong entry clears just that box. The PIN boxes are no longer
+  oversized on high-DPI screens.
+
 ## 2.3.1
 
 - **Update check works even when GitHub's API says "too many requests".** The API allows only 60

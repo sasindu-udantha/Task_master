@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.3.2"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -262,6 +262,8 @@ def work_area(root):
 
 
 def dark_titlebar(win):
+    """Dark title bar. Tk re-creates a window's frame when some settings change (e.g. resizable),
+    which drops the dark mode - so Dialog windows call this again right before they appear."""
     if not (IS_WIN and dwmapi):
         return
     try:
@@ -271,8 +273,32 @@ def dark_titlebar(win):
         for attr in (20, 19):
             if dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
                 break
+        # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED: repaint the title bar
+        user32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
     except Exception:
         pass
+
+
+class Dialog(tk.Toplevel):
+    """A Task Master window (Settings, Calendar, dialogs) that opens cleanly: it stays invisible
+    until its content is laid out and it is in its final place, then appears in one go - no white
+    flash, no jump from the default spot, no light title bar turning dark."""
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        try:
+            self.attributes("-alpha", 0.0)
+        except tk.TclError:
+            return
+        self.after(15, lambda: self.after_idle(self._reveal))   # after Tk has drawn the content
+
+    def _reveal(self):
+        try:
+            if not self.winfo_exists():
+                return
+            dark_titlebar(self)
+            self.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
 
 
 def set_capture_hidden(win, hidden):
@@ -2819,7 +2845,7 @@ class TaskDialog:
         self.app, self.task = app, task
         S = app.S
         self.rule = app.store.get_rule(task["rec_id"]) if task and task.get("rec_id") else None
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Edit task" if task else "New task")
         t.configure(bg=BG)
         t.resizable(False, False)
@@ -3205,7 +3231,7 @@ class CalendarWin:
     def __init__(self, app, date=None):
         self.app = app
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 Calendar")
         t.configure(bg=BG)
         dark_titlebar(t)
@@ -3787,7 +3813,7 @@ class DetailWin:
         self.day = dt.date.fromisoformat(day)
         self.show_all = set()
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title(f"Task Master \u00b7 {name}")
         t.configure(bg=BG)
         dark_titlebar(t)
@@ -4214,7 +4240,7 @@ class SettingsWin:
     def __init__(self, app, page="account"):
         self.app = app
         S = app.S
-        top = self.t = tk.Toplevel(app.root)
+        top = self.t = Dialog(app.root)
         top.title("Task Master \u00b7 Settings")
         top.configure(bg=BG)
         dark_titlebar(top)
@@ -4598,7 +4624,7 @@ class WelcomeDialog:
         self.app = app
         self.readonly = readonly
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title(f"Welcome to {APP_NAME}")
         t.configure(bg=BG)
         t.resizable(False, False)
@@ -5479,7 +5505,7 @@ class UpdateDialog:
     def __init__(self, app, info):
         self.app, self.info = app, info
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title(f"{APP_NAME} update")
         t.configure(bg=BG)
         t.resizable(False, False)
@@ -5776,7 +5802,7 @@ class RecoveryKeyDialog:
     """Shows a new recovery key once. Only its hash is kept, so it can't be shown again later."""
     def __init__(self, app, key):
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 Recovery key")
         t.configure(bg=BG)
         dark_titlebar(t)
@@ -5814,7 +5840,7 @@ class DevPanel:
         self.app = app
         self.tries = 0
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 Recovery")
         t.configure(bg=BG)
         dark_titlebar(t)
@@ -5962,72 +5988,96 @@ class DevPanel:
 
 class PinDialog:
     """Set, change or remove the PIN. mode: "set" | "change" | "remove"."""
+    TEXT = {"set": ("Set a PIN", "Choose 4 digits. Your tasks and screen time stay hidden until it's typed.",
+                    "Save PIN"),
+            "change": ("Change your PIN", "Type your current PIN, then choose a new one.", "Change PIN"),
+            "remove": ("Remove the PIN", "Type your current PIN to turn the PIN lock off.", "Remove PIN")}
+
     def __init__(self, app, mode="set", on_done=None):
         self.app, self.mode, self.on_done = app, mode, on_done
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 PIN")
         t.configure(bg=BG)
-        dark_titlebar(t)
         t.resizable(False, False)
         PAD = S(28)
         wrap = tk.Frame(t, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=PAD, pady=PAD)
+        wrap.pack(fill="both", expand=True, padx=PAD, pady=(S(24), PAD))
         lg = app.logo_img(40)
         if lg:
             self._lg = lg
             tk.Label(wrap, image=lg, bg=BG).pack()
-        titles = {"set": "Set a PIN", "change": "Change your PIN", "remove": "Remove the PIN"}
-        tk.Label(wrap, text=titles[mode], font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
-        tk.Label(wrap, text="4 digits. Your tasks stay hidden until the PIN is typed.",
-                 font=F["small"], fg=SUB, bg=BG, wraplength=S(320), justify="center").pack()
+        title, sub, action = self.TEXT[mode]
+        tk.Label(wrap, text=title, font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
+        tk.Label(wrap, text=sub, font=F["small"], fg=SUB, bg=BG, wraplength=S(300),
+                 justify="center").pack()
         self.entries = {}
-        rows = {"set": [("new", "New PIN"), ("confirm", "Repeat PIN")],
-                "change": [("cur", "Current PIN"), ("new", "New PIN"), ("confirm", "Repeat PIN")],
+        rows = {"set": [("new", "New PIN"), ("confirm", "Type it again")],
+                "change": [("cur", "Current PIN"), ("new", "New PIN"), ("confirm", "Type it again")],
                 "remove": [("cur", "Current PIN")]}[mode]
-        big = tkfont.Font(font=F["h1"]); big.configure(size=S(17))
+        big = tkfont.Font(font=F["h1"]); big.configure(size=16)
         vc = (t.register(lambda v: (v.isdigit() and len(v) <= 4) or v == ""), "%P")
+        order = [k for k, _ in rows]
         for key, label in rows:
-            tk.Label(wrap, text=label, font=F["tiny_b"], fg=SUB, bg=BG).pack(pady=(S(16), S(5)))
-            cell = tk.Frame(wrap, bg=SURF2, highlightthickness=1, highlightbackground=BORDER,
-                            highlightcolor=BLUE)
-            cell.pack()
-            e = tk.Entry(cell, show="\u25cf", font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
-                         relief="flat", bd=0, justify="center", width=8, validate="key", validatecommand=vc)
-            e.pack(padx=S(14), pady=S(9))
+            tk.Label(wrap, text=label, font=F["tiny_b"], fg=SUB, bg=BG).pack(pady=(S(14), S(5)))
+            holder, e = rounded_entry(wrap, app, S(170), BG, font=big, show="\u25cf", justify="center",
+                                      validate="key", validatecommand=vc)
+            holder.pack()
             self.entries[key] = e
-        self.msg = tk.Label(wrap, text="", font=F["tiny"], fg=RED, bg=BG)
+
+            def typed(ev, key=key):
+                if ev.keysym in ("Return", "KP_Enter", "Tab", "BackSpace"):
+                    return
+                if len(self.entries[key].get()) == 4:          # 4 digits: jump to the next box
+                    k = order.index(key)
+                    if k + 1 < len(order):
+                        self.entries[order[k + 1]].focus_set()
+                self.msg.config(text="")
+            e.bind("<KeyRelease>", typed)
+        self.msg = tk.Label(wrap, text="", font=F["small"], fg=RED, bg=BG)
         self.msg.pack(pady=(S(10), 0))
         br = tk.Frame(wrap, bg=BG)
-        br.pack(fill="x", pady=(S(16), 0))
-        ok = tk.Label(br, text="Save", font=F["semi"], bg=BLUE, fg="white", padx=S(22), pady=S(9), cursor="hand2")
+        br.pack(fill="x", pady=(S(12), 0))
+        danger = mode == "remove"
+        fill, hot = (RED, "#ff6b6b") if danger else (BLUE, "#6a9dff")
+        ok = tk.Label(br, text=action, font=F["semi"], bg=fill, fg="white", padx=S(22), pady=S(9),
+                      cursor="hand2")
         ok.pack(side="right")
         ok.bind("<Button-1>", lambda e: self.save())
-        pillify(ok, BLUE, "#6a9dff", radius=S(9))
+        pillify(ok, fill, hot, radius=S(9))
         no = tk.Label(br, text="Cancel", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(9), cursor="hand2")
         no.pack(side="right", padx=S(8))
         no.bind("<Button-1>", lambda e: t.destroy())
         pillify(no, SURF2, HOVER, radius=S(9))
         rows and self.entries[rows[0][0]].focus_set()
         t.bind("<Return>", lambda e: self.save())
+        t.bind("<KP_Enter>", lambda e: self.save())
+        t.bind("<Escape>", lambda e: t.destroy())
         t.update_idletasks()
-        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        w, h = max(t.winfo_reqwidth(), S(360)), t.winfo_reqheight()
         t.geometry(f"{w}x{h}+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
         t.lift(); t.focus_force(); t.grab_set()
+
+    def _bad(self, key, text):
+        self.msg.config(text=text)
+        e = self.entries.get(key)
+        if e:
+            e.delete(0, "end")
+            e.focus_set()
 
     def save(self):
         app = self.app
         vals = {k: e.get() for k, e in self.entries.items()}
         if self.mode in ("change", "remove"):
             if not pin_verify(vals["cur"], app.cfg.get("pin", "")):
-                self.msg.config(text="Current PIN is wrong"); return
+                return self._bad("cur", "That's not your current PIN")
         if self.mode == "remove":
             app.set_cfg("pin", "")
         else:
             if len(vals.get("new", "")) != 4 or not vals["new"].isdigit():
-                self.msg.config(text="PIN must be 4 digits (0\u20139)"); return
+                return self._bad("new", "The PIN must be 4 digits (0\u20139)")
             if vals["new"] != vals["confirm"]:
-                self.msg.config(text="The two PINs don't match"); return
+                return self._bad("confirm", "The two PINs don't match \u2014 type it again")
             app.set_cfg("pin", pin_hash(vals["new"]))
         self.t.grab_release(); self.t.destroy()
         if self.on_done:
@@ -6041,7 +6091,7 @@ class HardCloseAgree:
     def __init__(self, app, on_agree):
         self.app, self.on_agree = app, on_agree
         S = app.S
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 Focus lock")
         t.configure(bg=BG)
         dark_titlebar(t)
@@ -6095,7 +6145,7 @@ class HardCloseChallenge:
         S = app.S
         self.ok_count = 0
         self.code = ""
-        t = self.t = tk.Toplevel(app.root)
+        t = self.t = Dialog(app.root)
         t.title("Task Master \u00b7 Focus lock")
         t.configure(bg=BG)
         dark_titlebar(t)
