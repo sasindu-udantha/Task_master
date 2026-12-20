@@ -1,3 +1,53 @@
+## 2.3.0
+
+A clearer screen-time page, smarter activity detection, cleaner and safer internals.
+
+- **Three kinds of activity, shown clearly.** Screen time is now split into **Using** (keyboard &
+  mouse) and **Watching** (a video, call or game with no keyboard / mouse). New: **PC alone** – the
+  PC working by itself while you're away (downloads, rendering, updates). That is the computer's
+  activity, not yours, so it is shown separately and never counted as screen time.
+- **New screen-time page:** one bar shows where your day went (Using / Watching / PC alone / Idle)
+  with a plain-language legend, a live "Using now / Watching now / Away" pill, a comparison with
+  yesterday, when you started and last used the PC, a stacked by-hour chart (point at a bar to see
+  its numbers), share of the day for each app, and a 7-day chart with your daily average.
+- **Faster:** the page shows the top 6 apps and sites ("Show all" opens the rest) and only redraws
+  when something actually changed – it used to rebuild every row of every app once a minute.
+  The daily JSON file is only rewritten when there's something new.
+- **Graphics mode:** the blur switches off while a fullscreen game or video covers the screen (it
+  can't be seen anyway), so the GPU is left to the game; it comes back when you leave fullscreen.
+  The PIN prompt now sits on a solid card so it's readable on any wallpaper.
+- **Windows 10:** the widget, menus and notifications now have rounded corners too.
+- The header title no longer gets cut off by the icons (it used to show as "creen tim"), and the
+  hour labels on the Today card are no longer clipped.
+
+- **Playing video counts as active – now without screen capture, and even when muted.** Instead of
+  taking low-res screenshots of the window to look for movement, Task Master now uses two light
+  signals while you're idle: the Windows media controls (browsers / YouTube, Media Player, Netflix and
+  most players report "Playing" there, also while muted – Windows tells Task Master when it changes,
+  nothing is polled) and the Windows volume level (for players that don't report). Keyboard and mouse
+  stay the main signal. Music apps (Spotify etc.) and the desktop don't count.
+- **Recovery key instead of a built-in developer password.** The F9 panel now opens with a recovery
+  key made on your PC (shown once when you first set a PIN or turn on Focus lock, stored only as a
+  hash). Make a new one in Settings → Privacy. The lock screen shows "Forgot your PIN? Press F9". The
+  old password was the same for everyone and visible in the public source code.
+- **Focus lock has no separate start-up entry.** While Focus lock is on, the normal "Start with
+  Windows" setting stays on and Task Master starts the guardian itself. Your own setting comes back
+  when Focus lock is turned off. The guardian also stands down by itself if Focus lock is off.
+- **Websites:** only the history file of the browser you're actually using is read, in place – it is
+  no longer copied to a temp file. Opera GX, Arc and Zen are now recognised as browsers.
+- **Updates are only installed when their SHA-256 checksum matches** (before, a missing checksum file
+  meant no check), and only from this app's own GitHub releases.
+
+Fixes
+
+- A PIN with letters could be saved but never typed on the lock screen (locked out). PINs must now be
+  4 digits.
+- Restart from the tray force-closed the running copy (could lose the last minute of screen time and,
+  with Focus lock on, popped up the code test). The new copy now waits for the old one to close.
+- With Focus lock on, opening Task Master a second time force-closed the running copy. Now it doesn't.
+- With Focus lock on, the guardian could re-open Task Master in the middle of an update or restart.
+  It now waits until the update / restart has finished.
+
 ## 2.2.9
 
 - Screen time now counts a playing video as active even in a window with no keyboard or mouse: while

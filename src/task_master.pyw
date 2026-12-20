@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.9"
+APP_VERSION = "2.3.0"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -292,9 +292,51 @@ def set_capture_hidden(win, hidden):
 WIN11 = IS_WIN and sys.getwindowsversion().build >= 22000
 
 
+def win10_radius(win, small=False):
+    """Corner radius in pixels for Windows 10 (scaled with the display)."""
+    try:
+        sc = max(1.0, win.winfo_fpixels("1i") / 96.0)
+    except tk.TclError:
+        sc = 1.0
+    return int(round((5 if small else 9) * sc))
+
+
+def _win10_round(win, small=False):
+    """Windows 10 has no system rounded corners: give a borderless window a rounded shape (window
+    region). Follows the window's size; only for Task Master's own borderless windows."""
+    try:
+        gdi32 = ctypes.WinDLL("gdi32")
+        gdi32.CreateRoundRectRgn.restype = wt.HANDLE
+        gdi32.DeleteObject.argtypes = [wt.HANDLE]
+        user32.SetWindowRgn.argtypes = [wt.HWND, wt.HANDLE, wt.BOOL]
+
+        def apply(w, h):
+            if w < 4 or h < 4 or getattr(win, "_rgn_size", None) == (w, h):
+                return
+            win._rgn_size = (w, h)
+            hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
+            d = 2 * win10_radius(win, small)
+            rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d)
+            if rgn and not user32.SetWindowRgn(hwnd, rgn, True):   # Windows owns it on success
+                gdi32.DeleteObject(rgn)
+        win.update_idletasks()
+        apply(win.winfo_width(), win.winfo_height())
+        if not getattr(win, "_rgn_bound", False):
+            win._rgn_bound = True
+            win.bind("<Configure>", lambda e: e.widget is win and apply(e.width, e.height), add="+")
+    except Exception:
+        log("win10 corners: " + traceback.format_exc())
+
+
 def round_corners(win, small=False):
-    """Windows 11: let the system draw smooth rounded corners + a thin border (antialiased)."""
-    if not (IS_WIN and dwmapi):
+    """Rounded corners: Windows 11 draws them itself (smooth, with a thin border); on Windows 10
+    the window gets a rounded shape instead."""
+    if not IS_WIN:
+        return
+    if not WIN11:
+        _win10_round(win, small)
+        return
+    if not dwmapi:
         return
     try:
         hwnd = wt.HWND(user32.GetParent(win.winfo_id()) or win.winfo_id())
@@ -384,38 +426,65 @@ def pin_verify(pin, stored):
         return False
 
 
+# ---- Recovery key -----------------------------------------------------------
+# Made on this PC when you first set a PIN or turn on Focus lock, shown to you once, and stored
+# only as a salted hash (like the PIN). It opens the F9 recovery panel if you forget your PIN.
+# There is no built-in master password.
+_RK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def new_recovery_key():
+    raw = "".join(secrets.choice(_RK_ALPHABET) for _ in range(16))
+    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+
+
+def norm_recovery_key(s):
+    return re.sub(r"[^A-Z0-9]", "", (s or "").upper())
+
+
 # ---- Focus lock / guardian --------------------------------------------------
 # A second, openly named process ("Task Master Guardian") that restarts Task Master if it is
 # closed while Focus lock is on. The user turns this on themselves and agrees to it first. It is
-# NOT disguised or hidden from the system. A plain recovery hatch (a file named
-# DISABLE_GUARDIAN.txt in the data folder) always makes the guardian stand down.
+# NOT disguised or hidden from the system, and it has no start-up entry of its own: while Focus
+# lock is on, the normal "Start with Windows" setting stays on, and Task Master starts the guardian.
+# A plain recovery hatch (a file named DISABLE_GUARDIAN.txt in the data folder) always makes the
+# guardian stand down.
 GUARD_MUTEX = "TaskMaster_Guardian"
-GUARD_RUN_NAME = APP_NAME + " Guardian"
+GUARD_RUN_NAME = APP_NAME + " Guardian"            # start-up entry used by 2.2.x (removed now)
 GUARD_OFF = os.path.join(BASE, "guardian_off")       # app is exiting on purpose -> don't restart
 GUARD_PANIC = os.path.join(BASE, "DISABLE_GUARDIAN.txt")   # recovery hatch
+GUARD_PAUSE = os.path.join(BASE, "guardian_pause")   # restart / update in progress -> wait a moment
 
 
-def guardian_command():
-    if FROZEN:
-        return f'"{SCRIPT}" --guardian'
-    return f'"{pythonw_exe()}" "{SCRIPT}" --guardian'
+def guardian_pause():
+    """Tell the guardian not to re-open Task Master for a short while (restart or update)."""
+    try:
+        with open(GUARD_PAUSE, "w") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
 
 
-def set_guardian_startup(enable):
+def _guardian_paused():
+    try:
+        return time.time() - os.path.getmtime(GUARD_PAUSE) < 180
+    except OSError:
+        return False
+
+
+def remove_old_guardian_startup():
+    """2.2.x gave the guardian its own start-up entry. It isn't needed any more: remove it."""
     if not IS_WIN:
         return
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-            if enable:
-                winreg.SetValueEx(k, GUARD_RUN_NAME, 0, winreg.REG_SZ, guardian_command())
-            else:
-                try:
-                    winreg.DeleteValue(k, GUARD_RUN_NAME)
-                except FileNotFoundError:
-                    pass
+            try:
+                winreg.DeleteValue(k, GUARD_RUN_NAME)
+            except FileNotFoundError:
+                pass
     except OSError as e:
-        log(f"guardian startup failed: {e}")
+        log(f"guardian startup cleanup failed: {e}")
 
 
 def mutex_alive(name):
@@ -451,6 +520,7 @@ def run_guardian():
         if ctypes.get_last_error() == 183:            # another guardian already runs
             return
     time.sleep(3)
+    n = 0
     while True:
         try:
             if os.path.exists(GUARD_PANIC):
@@ -461,9 +531,12 @@ def run_guardian():
                 except OSError:
                     pass
                 break                                 # the app was closed on purpose
-            if not mutex_alive(MUTEX_NAME):
+            n += 1
+            if n % 5 == 0 and not load_cfg().get("hard_close"):
+                break                                 # Focus lock is off -> nothing to guard
+            if not mutex_alive(MUTEX_NAME) and not _guardian_paused():
                 time.sleep(1)
-                if os.path.exists(GUARD_OFF) or os.path.exists(GUARD_PANIC):
+                if os.path.exists(GUARD_OFF) or os.path.exists(GUARD_PANIC) or _guardian_paused():
                     continue
                 if not mutex_alive(MUTEX_NAME):
                     spawn_main()
@@ -554,7 +627,7 @@ DEFAULT_CFG = {
     "alpha": 0.94,
     "idle_threshold": 90,        # seconds without input = away
     "fullscreen_active": True,   # games/videos in fullscreen count as active
-    "screen_motion": True,       # on-screen motion (a playing video) counts as active, even windowed
+    "screen_motion": True,       # sound playing (a video / call) counts as active, even windowed
     "hold_in_fullscreen": True,  # don't pop windows over a fullscreen game
     "sound": True,
     "pin_mode": "desktop",       # desktop | bottom | top
@@ -573,6 +646,8 @@ DEFAULT_CFG = {
     "lock_idle": True,           # re-lock after ~1 minute with no activity
     "menu_exit": False,          # show "Exit Task Master" in the ⋯ menu
     "hard_close": False,         # Focus lock: very hard to close + a guardian restarts it
+    "startup_before_focus": None,  # "Start with Windows" as it was before Focus lock turned it on
+    "recovery": "",              # recovery key (salted hash only) for the F9 recovery panel
 }
 
 
@@ -672,6 +747,14 @@ class Store:
             self.db.execute("ALTER TABLE recurring ADD COLUMN all_day INTEGER DEFAULT 0")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_occ ON tasks(rec_id, occ_date) "
                         "WHERE rec_id IS NOT NULL")
+        # activity states (2.4): of the screen time, how much was "watching" (no keyboard/mouse), and how
+        # long the PC worked by itself while you were away (downloads, rendering - never screen time)
+        dcols = {r[1] for r in self.db.execute("PRAGMA table_info(daily)")}
+        for col in ("media_secs", "busy_secs"):
+            if col not in dcols:
+                self.db.execute(f"ALTER TABLE daily ADD COLUMN {col} REAL DEFAULT 0")
+        self.db.execute("CREATE TABLE IF NOT EXISTS hour_state(day TEXT, hour INTEGER, media REAL DEFAULT 0, "
+                        "busy REAL DEFAULT 0, PRIMARY KEY(day, hour))")
         self.db.commit()
 
     # tasks
@@ -798,7 +881,12 @@ class Store:
                 self._touch()
 
     # usage
-    def flush(self, usage, daily):
+    def flush(self, usage, daily, hstate=None):
+        if hstate:
+            self.db.executemany(
+                "INSERT INTO hour_state(day,hour,media,busy) VALUES(?,?,?,?) ON CONFLICT(day,hour) DO UPDATE "
+                "SET media=media+excluded.media, busy=busy+excluded.busy",
+                [(k[0], k[1], v[0], v[1]) for k, v in hstate.items()])
         if usage:
             self.db.executemany(
                 "INSERT INTO usage(day,hour,app,site,secs) VALUES(?,?,?,?,?) "
@@ -806,19 +894,31 @@ class Store:
                 [(k[0], k[1], k[2], k[3], v) for k, v in usage.items()])
         if daily:
             self.db.executemany(
-                "INSERT INTO daily(day,on_secs,active_secs,first_ts,last_ts) VALUES(?,?,?,?,?) "
+                "INSERT INTO daily(day,on_secs,active_secs,first_ts,last_ts,media_secs,busy_secs) "
+                "VALUES(?,?,?,?,?,?,?) "
                 "ON CONFLICT(day) DO UPDATE SET on_secs=on_secs+excluded.on_secs, "
                 "active_secs=active_secs+excluded.active_secs, "
+                "media_secs=media_secs+excluded.media_secs, busy_secs=busy_secs+excluded.busy_secs, "
                 "first_ts=CASE WHEN first_ts IS NULL THEN excluded.first_ts "
                 "WHEN excluded.first_ts IS NULL THEN first_ts ELSE MIN(first_ts, excluded.first_ts) END, "
                 "last_ts=CASE WHEN last_ts IS NULL THEN excluded.last_ts "
                 "WHEN excluded.last_ts IS NULL THEN last_ts ELSE MAX(last_ts, excluded.last_ts) END",
-                [(d, v[0], v[1], v[2], v[3]) for d, v in daily.items()])
+                [(d, v[0], v[1], v[2], v[3], v[4], v[5]) for d, v in daily.items()])
         self.db.commit()
 
     def day_row(self, day):
         r = self.db.execute("SELECT * FROM daily WHERE day=?", (day,)).fetchone()
-        return dict(r) if r else {"on_secs": 0, "active_secs": 0, "first_ts": None, "last_ts": None}
+        d = dict(r) if r else {"on_secs": 0, "active_secs": 0, "first_ts": None, "last_ts": None}
+        d["media_secs"] = max(0.0, d.get("media_secs") or 0.0)
+        d["busy_secs"] = max(0.0, d.get("busy_secs") or 0.0)
+        return d
+
+    def hour_states(self, day):
+        """Per hour: (watching seconds, PC-busy seconds)."""
+        media, busy = [0.0] * 24, [0.0] * 24
+        for r in self.db.execute("SELECT hour, media, busy FROM hour_state WHERE day=?", (day,)):
+            media[r["hour"]], busy[r["hour"]] = max(0.0, r["media"]), max(0.0, r["busy"])
+        return media, busy
 
     def hourly(self, day):
         out = [0.0] * 24
@@ -915,6 +1015,13 @@ class Store:
             "SELECT day, active_secs FROM daily WHERE day>=?", (days[0],))}
         return [max(0.0, res.get(d, 0.0)) for d in days]
 
+    def week_states(self, days):
+        """Per day: (screen time, of which watching)."""
+        res = {r["day"]: (max(0.0, r["active_secs"] or 0.0), max(0.0, r["media_secs"] or 0.0))
+               for r in self.db.execute("SELECT day, active_secs, media_secs FROM daily WHERE day>=? AND day<=?",
+                                        (days[0], days[-1]))}
+        return [res.get(d, (0.0, 0.0)) for d in days]
+
 
 # ----------------------------------------------------------------------------
 # App / website naming
@@ -923,7 +1030,7 @@ BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
             "opera_gx.exe", "vivaldi.exe", "arc.exe", "zen.exe"}
 APP_NAMES = {
     "chrome.exe": "Chrome", "msedge.exe": "Edge", "firefox.exe": "Firefox", "brave.exe": "Brave",
-    "opera.exe": "Opera", "vivaldi.exe": "Vivaldi", "code.exe": "VS Code", "explorer.exe": "File Explorer",
+    "opera.exe": "Opera", "opera_gx.exe": "Opera GX", "arc.exe": "Arc", "zen.exe": "Zen", "vivaldi.exe": "Vivaldi", "code.exe": "VS Code", "explorer.exe": "File Explorer",
     "rdr2.exe": "Red Dead Redemption 2", "capcut.exe": "CapCut", "discord.exe": "Discord",
     "telegram.exe": "Telegram", "whatsapp.exe": "WhatsApp", "spotify.exe": "Spotify", "vlc.exe": "VLC",
     "notepad.exe": "Notepad", "winword.exe": "Word", "excel.exe": "Excel", "powerpnt.exe": "PowerPoint",
@@ -1012,16 +1119,21 @@ def _norm_title(t):
 
 
 class UrlBook:
-    """Finds the web address of a page from its title, using the browsers' own history files on this PC.
-    Read at most every few minutes, read-only, no extension needed."""
-    CHROMIUM = [r"Google\Chrome\User Data", r"Microsoft\Edge\User Data", r"BraveSoftware\Brave-Browser\User Data",
-                r"Vivaldi\User Data", r"Chromium\User Data"]
+    """Finds the web address of a page from its title, using the history file of the browser you are
+    using, on this PC. Opened read-only in place (never copied, never changed), at most every few
+    minutes, and only for the browser the page is open in. No extension needed."""
+    CHROMIUM = {"Chrome": r"Google\Chrome\User Data", "Edge": r"Microsoft\Edge\User Data",
+                "Brave": r"BraveSoftware\Brave-Browser\User Data", "Vivaldi": r"Vivaldi\User Data",
+                "Chromium": r"Chromium\User Data"}
+    OPERA = {"Opera": r"Opera Software\Opera Stable", "Opera GX": r"Opera Software\Opera GX Stable"}
 
     def __init__(self):
-        self.map = {}
-        self.last = 0.0
+        self.maps = {}         # browser name -> {normalised title: url}
+        self.last = {}         # browser name -> last read time
 
     def _query(self, path, sql, args):
+        # immutable=1: read the file as it is, without taking the browser's lock (the browser keeps
+        # it open while running). If it can't be read right now we simply try again later.
         try:
             uri = pathlib.Path(path).as_uri() + "?mode=ro&immutable=1"
             con = sqlite3.connect(uri, uri=True, timeout=1)
@@ -1030,45 +1142,41 @@ class UrlBook:
             finally:
                 con.close()
         except Exception:
-            pass
-        try:                                         # file locked by the browser: read a temp copy
-            tmp = os.path.join(tempfile.gettempdir(), "taskmaster_hist.tmp")
-            shutil.copy2(path, tmp)
-            con = sqlite3.connect(tmp)
-            try:
-                return con.execute(sql, args).fetchall()
-            finally:
-                con.close()
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-        except Exception:
             return []
 
-    def refresh(self, min_gap=300):
-        if time.time() - self.last < min_gap:
-            return
-        self.last = time.time()
-        found = []
+    def _paths(self, browser):
         local = os.environ.get("LOCALAPPDATA", "")
         roam = os.environ.get("APPDATA", "")
-        since_webkit = int((time.time() - 3 * 86400 + 11644473600) * 1e6)
-        paths = []
-        for root in self.CHROMIUM:
-            paths += glob.glob(os.path.join(local, *root.split("\\"), "*", "History"))
-        paths += glob.glob(os.path.join(roam, r"Opera Software", "*", "History"))
-        for pth in paths:
-            for url, title, lv in self._query(
-                    pth, "SELECT url, title, last_visit_time FROM urls WHERE last_visit_time>? "
-                         "ORDER BY last_visit_time DESC LIMIT 4000", (since_webkit,)):
-                found.append((lv / 1e6 - 11644473600, title, url))
-        since_ff = int((time.time() - 3 * 86400) * 1e6)
-        for pth in glob.glob(os.path.join(roam, "Mozilla", "Firefox", "Profiles", "*", "places.sqlite")):
-            for url, title, lv in self._query(
-                    pth, "SELECT url, title, last_visit_date FROM moz_places WHERE last_visit_date>? "
-                         "ORDER BY last_visit_date DESC LIMIT 4000", (since_ff,)):
-                found.append(((lv or 0) / 1e6, title, url))
+        if browser in self.CHROMIUM:
+            return "chromium", glob.glob(os.path.join(local, *self.CHROMIUM[browser].split("\\"), "*", "History"))
+        if browser in self.OPERA:
+            root = os.path.join(roam, *self.OPERA[browser].split("\\"))
+            return "chromium", glob.glob(os.path.join(root, "History")) + glob.glob(os.path.join(root, "*", "History"))
+        if browser in ("Firefox", "Zen"):
+            base = "Mozilla\\Firefox" if browser == "Firefox" else "zen"
+            return "firefox", glob.glob(os.path.join(roam, *base.split("\\"), "Profiles", "*", "places.sqlite"))
+        return "", []
+
+    def refresh(self, browser, min_gap=300):
+        if time.time() - self.last.get(browser, 0.0) < min_gap:
+            return
+        self.last[browser] = time.time()
+        kind, paths = self._paths(browser)
+        found = []
+        if kind == "chromium":
+            since = int((time.time() - 3 * 86400 + 11644473600) * 1e6)
+            for pth in paths:
+                for url, title, lv in self._query(
+                        pth, "SELECT url, title, last_visit_time FROM urls WHERE last_visit_time>? "
+                             "ORDER BY last_visit_time DESC LIMIT 4000", (since,)):
+                    found.append((lv / 1e6 - 11644473600, title, url))
+        elif kind == "firefox":
+            since = int((time.time() - 3 * 86400) * 1e6)
+            for pth in paths:
+                for url, title, lv in self._query(
+                        pth, "SELECT url, title, last_visit_date FROM moz_places WHERE last_visit_date>? "
+                             "ORDER BY last_visit_date DESC LIMIT 4000", (since,)):
+                    found.append(((lv or 0) / 1e6, title, url))
         found.sort()                                  # newest wins
         m = {}
         for ts, title, url in found:
@@ -1076,16 +1184,16 @@ class UrlBook:
             if k and k not in ("new tab", "untitled"):
                 m[k] = url
         if m:
-            self.map = m
+            self.maps[browser] = m
 
-    def lookup(self, page):
+    def lookup(self, page, browser):
         k = _norm_title(page)
         if not k:
             return None
-        url = self.map.get(k)
+        url = self.maps.get(browser, {}).get(k)
         if url is None and k not in ("new tab", "untitled", "new private tab"):
-            self.refresh(min_gap=180)                # unknown page: re-read history, at most every 3 min
-            url = self.map.get(k)
+            self.refresh(browser, min_gap=180)       # unknown page: re-read history, at most every 3 min
+            url = self.maps.get(browser, {}).get(k)
         return url
 
 
@@ -1147,6 +1255,272 @@ def classify(exe, title, pid):
 
 
 # ----------------------------------------------------------------------------
+# "Is sound playing?" - the Windows volume meter (the same level the volume mixer shows).
+# Used only while you're idle, to tell "watching a video / in a call" from "away". It reads one
+# number (the current output level); it never records or captures any audio or picture.
+# ----------------------------------------------------------------------------
+class SoundMeter:
+    CLSID_ENUM = "BCDE0395-E52F-467C-8E3D-C4579291692E"     # MMDeviceEnumerator
+    IID_ENUM = "A95664D2-9614-4F35-A746-DE8DB63617E6"       # IMMDeviceEnumerator
+    IID_METER = "C02216F6-8C67-4B5B-9D00-D008E73E0064"      # IAudioMeterInformation
+
+    def __init__(self):
+        self.meter = None
+        self.made = 0.0
+        self.fails = 0
+        self.ok = IS_WIN
+        if not IS_WIN:
+            return
+        try:
+            import uuid
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("b", ctypes.c_ubyte * 16)]
+            self._g = {k: GUID.from_buffer_copy(uuid.UUID(v).bytes_le)
+                       for k, v in (("clsid", self.CLSID_ENUM), ("enum", self.IID_ENUM), ("meter", self.IID_METER))}
+            self.GUID = GUID
+            self.ole32 = ctypes.WinDLL("ole32")
+            self.ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
+            self.ole32.CoInitializeEx.restype = ctypes.c_long
+            self.ole32.CoCreateInstance.argtypes = [ctypes.POINTER(GUID), ctypes.c_void_p, wt.DWORD,
+                                                    ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+            self.ole32.CoCreateInstance.restype = ctypes.c_long
+            self.ole32.CoInitializeEx(None, 0x2)     # apartment-threaded; fine if Tk already did it
+        except Exception:
+            log("sound meter: " + traceback.format_exc())
+            self.ok = False
+
+    @staticmethod
+    def _call(ptr, index, argtypes, *args):
+        """Call method number `index` of a COM interface pointer."""
+        vtbl = ctypes.cast(ctypes.c_void_p(ptr), ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(vtbl[index])
+        return fn(ptr, *args)
+
+    def _release(self, ptr):
+        if ptr:
+            try:
+                self._call(ptr, 2, [])                # IUnknown::Release
+            except Exception:
+                pass
+
+    def _make(self):
+        self._release(self.meter)
+        self.meter = None
+        self.made = time.monotonic()
+        enum, dev, meter = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        try:
+            if self.ole32.CoCreateInstance(ctypes.byref(self._g["clsid"]), None, 0x1,       # in-process
+                                           ctypes.byref(self._g["enum"]), ctypes.byref(enum)) < 0 or not enum:
+                return
+            # IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eMultimedia, &device)
+            if self._call(enum.value, 4, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                          0, 1, ctypes.byref(dev)) < 0 or not dev:
+                return                                # no speakers / headphones right now
+            # IMMDevice::Activate(IID_IAudioMeterInformation, CLSCTX_ALL, NULL, &meter)
+            if self._call(dev.value, 3, [ctypes.POINTER(self.GUID), wt.DWORD, ctypes.c_void_p,
+                                         ctypes.POINTER(ctypes.c_void_p)],
+                          ctypes.byref(self._g["meter"]), 0x17, None, ctypes.byref(meter)) >= 0 and meter:
+                self.meter = meter.value
+        finally:
+            self._release(dev.value)
+            self._release(enum.value)
+
+    def level(self):
+        """Current output level 0.0 - 1.0 of the default speakers/headphones (0 when silent)."""
+        if not self.ok:
+            return 0.0
+        try:
+            # re-open now and then, so a switch to headphones / another output is followed
+            if self.meter is None or time.monotonic() - self.made > 60:
+                self._make()
+            if self.meter is None:
+                return 0.0
+            peak = ctypes.c_float()
+            if self._call(self.meter, 3, [ctypes.POINTER(ctypes.c_float)], ctypes.byref(peak)) < 0:
+                self.meter = None                     # output device went away: re-open next time
+                return 0.0
+            self.fails = 0
+            return float(peak.value)
+        except Exception:
+            self.fails += 1
+            if self.fails >= 5:                       # keeps failing on this PC: stop trying
+                self.ok = False
+                log("sound meter disabled: " + traceback.format_exc())
+            self.meter = None
+            return 0.0
+
+
+# Apps where "sound is playing" doesn't mean you're watching (background music, the desktop).
+NOT_WATCHING_EXES = {"explorer.exe", "spotify.exe", "music.ui.exe", "applemusic.exe", "itunes.exe",
+                     "foobar2000.exe", "aimp.exe", "musicbee.exe"}
+# The same music apps as they name themselves in Windows media sessions (app ids).
+MUSIC_APP_IDS = ("spotify", "zunemusic", "applemusic", "itunes", "foobar2000", "aimp", "musicbee")
+
+
+# ----------------------------------------------------------------------------
+# Windows media sessions - the media controls Windows shows in the volume / quick settings flyout.
+# Browsers (YouTube etc.), Windows Media Player, Netflix and most players report "Playing" /
+# "Paused" there, also while muted. Event-driven: Windows tells us when playback starts or stops,
+# so nothing is polled. Only the play state and the app id are read (not titles).
+# Optional: needs the "winrt" packages. Without them this stays off and the sound level is used.
+# ----------------------------------------------------------------------------
+class MediaWatcher:
+    PLAYING = 4                          # GlobalSystemMediaTransportControlsSessionPlaybackStatus.PLAYING
+
+    def __init__(self):
+        self.ok = False
+        self._lock = threading.Lock()
+        self._state = {}                 # app id -> playing?
+        self._subs = []                  # (session, event token)
+        self._mgr = None
+        self._idle = threading.Event()   # never set: keeps the helper thread parked (0 CPU)
+        if IS_WIN:
+            threading.Thread(target=self._run, name="media-sessions", daemon=True).start()
+
+    def _run(self):
+        try:
+            import winrt.runtime as wrt
+            from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Mgr
+        except Exception:
+            log("media sessions: winrt not installed - using the sound level only")
+            return
+        try:
+            try:
+                wrt.init_apartment(wrt.MTA)          # this helper thread only; Tk keeps its own
+            except Exception:
+                pass
+            self._mgr = Mgr.request_async().get()
+            self._mgr.add_sessions_changed(self._on_sessions)
+            self._resubscribe()
+            self.ok = True
+            log("media sessions: on")
+        except Exception:
+            log("media sessions: " + traceback.format_exc())
+            return
+        self._idle.wait()                  # stay alive (holds the subscriptions), no work at all
+
+    @staticmethod
+    def _playing(session):
+        try:
+            info = session.get_playback_info()
+            return info is not None and int(info.playback_status) == MediaWatcher.PLAYING
+        except Exception:
+            return False
+
+    @staticmethod
+    def _app_id(session):
+        try:
+            return (session.source_app_user_model_id or "").lower()
+        except Exception:
+            return ""
+
+    def _resubscribe(self):
+        """(Re)listen to every media session. Called at start and when sessions come or go."""
+        with self._lock:
+            old, self._subs = self._subs, []
+        for sess, tok in old:
+            try:
+                sess.remove_playback_info_changed(tok)
+            except Exception:
+                pass
+        subs, state = [], {}
+        for sess in self._mgr.get_sessions():
+            try:
+                subs.append((sess, sess.add_playback_info_changed(self._on_playback)))
+                aid = self._app_id(sess)
+                state[aid] = state.get(aid, False) or self._playing(sess)
+            except Exception:
+                pass
+        with self._lock:
+            self._subs, self._state = subs, state
+
+    # Windows calls these on its own threads: only update the small state table.
+    def _on_sessions(self, mgr, args):
+        try:
+            self._resubscribe()
+        except Exception:
+            log("media sessions: " + traceback.format_exc())
+
+    def _on_playback(self, session, args):
+        aid = self._app_id(session)
+        playing = self._playing(session)
+        with self._lock:
+            self._state[aid] = playing
+
+    def playing(self):
+        """True if a video / player (not a music app) is playing right now. Just reads a table."""
+        if not self.ok:
+            return False
+        with self._lock:
+            return any(on and not any(m in aid for m in MUSIC_APP_IDS) for aid, on in self._state.items())
+
+
+# ----------------------------------------------------------------------------
+# "Is the PC working by itself?" - only checked while you're away, at most every 8 s.
+# CPU busy (rendering, compiling, updates) or lots of network packets (a download). This is the
+# computer's activity, not yours: it is shown separately and never counted as screen time.
+# ----------------------------------------------------------------------------
+class BusyMeter:
+    CPU_BUSY = 0.25          # 25 % of the whole CPU, or more
+    NET_BUSY = 300           # packets per second (roughly 300 KB/s and up)
+
+    def __init__(self):
+        self.ok = IS_WIN
+        self.prev = None     # (monotonic time, idle, kernel, user, [packet counters])
+        self.busy = False
+        if not IS_WIN:
+            return
+        try:
+            self.iphlp = ctypes.WinDLL("iphlpapi")
+            self.iphlp.GetTcpStatisticsEx.argtypes = [ctypes.c_void_p, wt.ULONG]
+            self.iphlp.GetUdpStatisticsEx.argtypes = [ctypes.c_void_p, wt.ULONG]
+            kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(wt.FILETIME)] * 3
+        except Exception:
+            log("busy meter: " + traceback.format_exc())
+            self.ok = False
+
+    def _read(self):
+        i, k, u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+        if not kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)):
+            return None
+        ft = lambda x: (x.dwHighDateTime << 32) | x.dwLowDateTime
+        pk = []
+        for fam in (2, 23):                                    # IPv4, IPv6
+            tcp = (wt.DWORD * 15)()                            # MIB_TCPSTATS
+            if self.iphlp.GetTcpStatisticsEx(tcp, fam) == 0:
+                pk += [tcp[9], tcp[10]]                        # segments in / out
+            udp = (wt.DWORD * 5)()                             # MIB_UDPSTATS
+            if self.iphlp.GetUdpStatisticsEx(udp, fam) == 0:
+                pk += [udp[0], udp[3]]                         # datagrams in / out (QUIC downloads)
+        return time.monotonic(), ft(i), ft(k), ft(u), pk
+
+    def sample(self):
+        """True if the PC is busy by itself right now. Cheap: a few counters, every 8 s at most."""
+        if not self.ok:
+            return False
+        now = time.monotonic()
+        if self.prev and now - self.prev[0] < 8:
+            return self.busy
+        try:
+            cur = self._read()
+        except Exception:
+            log("busy meter: " + traceback.format_exc())
+            self.ok = False
+            return False
+        prev, self.prev = self.prev, cur
+        if not cur or not prev or now - prev[0] > 30 or len(cur[4]) != len(prev[4]):
+            self.busy = False                                  # first look after a while: no verdict yet
+            return False
+        secs = now - prev[0]
+        total = (cur[2] - prev[2]) + (cur[3] - prev[3])        # kernel time includes idle time
+        cpu = 1.0 - (cur[1] - prev[1]) / total if total > 0 else 0.0
+        pps = sum((a - b) % (1 << 32) for a, b in zip(cur[4], prev[4])) / secs
+        self.busy = cpu >= self.CPU_BUSY or pps >= self.NET_BUSY
+        return self.busy
+
+
+# ----------------------------------------------------------------------------
 # Tracker - one cheap sample every 2 s
 # ----------------------------------------------------------------------------
 class Tracker:
@@ -1160,16 +1534,22 @@ class Tracker:
         self.cur = None        # current usage session [app, site, title, start, last]
         self.runs = {}         # app name -> app_runs id (window currently open)
         self.n = 0
-        self._frame = None     # last low-res snapshot of the foreground window (for motion check)
-        self._frame_hwnd = None
+        self.sound = SoundMeter()
+        self.media = MediaWatcher()
+        self.pcbusy = BusyMeter()
+        self.hstate = {}       # (day, hour) -> [watching secs, PC busy secs]
+        self.state = "away"    # active | media | busy | away  (what you're doing right now)
+        self.heard = 0.0       # last time a video / sound was playing (monotonic)
 
     def _u(self, key, v):
         self.usage[key] = self.usage.get(key, 0.0) + v
 
-    def _d(self, day, on=0.0, act=0.0, ts=None):
-        d = self.daily.setdefault(day, [0.0, 0.0, None, None])
+    def _d(self, day, on=0.0, act=0.0, ts=None, media=0.0, busy=0.0):
+        d = self.daily.setdefault(day, [0.0, 0.0, None, None, 0.0, 0.0])
         d[0] += on
         d[1] += act
+        d[4] += media
+        d[5] += busy
         if ts:
             d[2] = ts if d[2] is None else min(d[2], ts)
             d[3] = ts if d[3] is None else max(d[3], ts)
@@ -1191,7 +1571,7 @@ class Tracker:
             try:
                 url = None
                 if c[0] in BROWSER_NAMES:
-                    url = self.app.urlbook.lookup(page_title(c[2]))
+                    url = self.app.urlbook.lookup(page_title(c[2]), c[0])
                 self.app.store.add_session(c[0], c[1], c[2], c[3], e, url)
             except Exception as ex:
                 log(f"session save failed: {ex}")
@@ -1229,28 +1609,18 @@ class Tracker:
             self.app.store.close_run(rid, now_ts)
         self.runs.clear()
 
-    def _screen_moving(self, hwnd):
-        """True if the foreground window's picture is changing (e.g. a video is playing). Only called
-        when you've been idle, and never over a fullscreen game, so it costs nothing while you play."""
-        if not IS_WIN or not hwnd:
+    def _media_playing(self, exe, pid):
+        """True if you're watching or listening, not away: a media session says "Playing" (works
+        even when muted), or sound is playing. Only asked while you're idle and not over a fullscreen
+        game. Keyboard / mouse input is still the main signal; this only adds to it."""
+        if pid == os.getpid() or exe in NOT_WATCHING_EXES:
             return False
-        try:
-            from PIL import ImageGrab
-            r = wt.RECT()
-            if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
-                return False
-            if r.right - r.left < 40 or r.bottom - r.top < 40:
-                return False
-            im = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom), all_screens=True)
-            data = list(im.convert("L").resize((32, 32)).getdata())
-            prev, self._frame = self._frame, data
-            prev_h, self._frame_hwnd = self._frame_hwnd, hwnd
-            if prev is None or prev_h != hwnd:
-                return True                       # first look at this window: assume it's in use
-            diff = sum(abs(a - b) for a, b in zip(data, prev)) / len(data)
-            return diff > 2.5                     # average pixel change -> something is moving
-        except Exception:
-            return False
+        now = time.monotonic()
+        if self.media.playing():               # free: Windows already told us (event)
+            self.heard = now
+        elif self.sound.level() > 0.0005:      # players that don't report a media session
+            self.heard = now
+        return now - self.heard < 12          # a quiet / buffering moment doesn't count as "away"
 
     def tick(self):
         now = time.monotonic()
@@ -1270,40 +1640,53 @@ class Tracker:
         day = d.strftime("%Y-%m-%d")
         self._d(day, on=delta)
         if not hwnd or exe in LOCK_EXES:
-            self._discard_pending()
-            self._end_session(now_ts - idle)
+            self._away(day, d.hour, delta, now_ts - idle)
             return
-        media = fs and self.app.cfg.get("fullscreen_active", True)
-        motion = False
-        if idle >= self.app.cfg.get("idle_threshold", 90) and not media:
-            # no keyboard/mouse for a while: is a video playing on screen? if not, you're away.
-            if self.app.cfg.get("screen_motion", True) and self._screen_moving(hwnd):
-                motion = True
-            else:
-                self._discard_pending()
-                self._end_session(now_ts - idle)   # session really ended at your last input
-                return
+        cfg = self.app.cfg
+        fs_media = fs and cfg.get("fullscreen_active", True)
+        playing = False
+        if idle > 5 and not fs_media and cfg.get("screen_motion", True):
+            playing = self._media_playing(exe, pid)    # a video (even muted) / call
+        if idle >= cfg.get("idle_threshold", 90) and not fs_media and not playing:
+            self._away(day, d.hour, delta, now_ts - idle)   # no input, nothing playing: you're away
+            return
+        # ACTIVE = keyboard / mouse;  MEDIA_ACTIVE = watching / playing with no keyboard or mouse
+        watching = idle > 5 and (fs_media or playing)
         name, site = classify(exe, title, pid)
         key = (day, d.hour, name, site)
         self._u(key, delta)
-        self._d(day, act=delta, ts=now_ts)
+        self._d(day, act=delta, ts=now_ts, media=delta if watching else 0.0)
+        if watching:
+            self.hstate.setdefault((day, d.hour), [0.0, 0.0])[0] += delta
         self._session(name, site, title, now_ts, delta)
-        if idle > 5 and not media and not motion:
-            self.pending.append((key, delta))
+        self.state = "media" if watching else "active"
+        if idle > 5 and not watching:
+            self.pending.append((key, delta))     # maybe you walked away: decided at the threshold
         else:
-            self.pending.clear()                   # input, a fullscreen video, or on-screen motion = real use
+            self.pending.clear()                   # input, or a video / game = real use
+
+    def _away(self, day, hour, delta, end):
+        """You're not using the PC. Is it working by itself (BACKGROUND_BUSY), or just idle?"""
+        self._discard_pending()
+        self._end_session(end)                     # the session really ended at your last input
+        if self.pcbusy.sample():
+            self.state = "busy"
+            self._d(day, busy=delta)
+            self.hstate.setdefault((day, hour), [0.0, 0.0])[1] += delta
+        else:
+            self.state = "away"
 
     def flush(self):
         try:
             self.app.store.touch_runs(list(self.runs.values()), time.time())
         except Exception:
             pass
-        if not self.usage and not self.daily:
+        if not self.usage and not self.daily and not self.hstate:
             self.app.store.db.commit()
             return
         try:
-            self.app.store.flush(self.usage, self.daily)
-            self.usage, self.daily = {}, {}
+            self.app.store.flush(self.usage, self.daily, self.hstate)
+            self.usage, self.daily, self.hstate = {}, {}, {}
         except Exception as e:
             log(f"flush failed: {e}")
 
@@ -2069,7 +2452,9 @@ class Toggle(tk.Canvas):
     def flip(self, e=None):
         self.v = not self.v
         self.draw()
-        self.cmd(self.v)
+        if self.cmd(self.v) is False:          # the change was refused: show the real state again
+            self.v = not self.v
+            self.draw()
 
 
 def chips(parent, app, options, current, on_pick, bg):
@@ -3272,7 +3657,7 @@ def web_sessions(app, d0, d1=None):
                     "url": None, "live": True})
     for x in out:
         page = page_title(x["title"]) or x["site"] or "Untitled"
-        url = x.get("url") or app.urlbook.lookup(page)
+        url = x.get("url") or app.urlbook.lookup(page, x["app"])
         dom, host = url_parts(url) if url else (None, None)
         if not dom:                                     # address unknown: group by the site name
             dom = host = x["site"] or "Unknown"
@@ -3656,8 +4041,13 @@ def export_day_json(app, day):
                       "repeat": describe_rule(r["kind"], r["mask"], r["mday"]) if r else None})
     data = {
         "date": day, "saved_at": iso(time.time()),
-        "pc_on_seconds": round(on), "active_seconds": round(active), "idle_seconds": round(max(0, on - active)),
-        "pc_on": fmt_dur(on), "active": fmt_dur(active), "idle": fmt_dur(max(0, on - active)),
+        "pc_on_seconds": round(on), "active_seconds": round(active),
+        "idle_seconds": round(max(0, on - active - row["busy_secs"])),
+        "pc_on": fmt_dur(on), "active": fmt_dur(active), "idle": fmt_dur(max(0, on - active - row["busy_secs"])),
+        # active = using (keyboard / mouse) + watching (video, call or game with no keyboard / mouse)
+        "using_seconds": round(max(0, active - row["media_secs"])), "watching_seconds": round(row["media_secs"]),
+        # the PC working by itself while you were away (downloads, rendering) - not screen time
+        "pc_busy_alone_seconds": round(row["busy_secs"]),
         "first_use": iso(row["first_ts"]), "last_use": iso(row["last_ts"]),
         "hourly_active_seconds": [round(v) for v in st.hourly(day)],
         "apps": apps,
@@ -3941,7 +4331,7 @@ class SettingsWin:
         def on(v):
             self.app.set_cfg(key, v)
             if cmd:
-                cmd(v)
+                return cmd(v)
         Toggle(right, self.app, self.app.cfg.get(key), on, SURF).pack()
 
     def slider(self, card, label, lo, hi, val, cmd, res=1, fmt=str, desc=None, first=False):
@@ -4103,9 +4493,10 @@ class SettingsWin:
                     fmt=lambda v: f"{v // 60}m {v % 60}s" if v % 60 else f"{v // 60}m", first=True)
         self.toggle(k, "Fullscreen counts as active", "fullscreen_active",
                     "Games with a controller and videos you watch without touching the mouse")
-        self.toggle(k, "On-screen motion counts as active", "screen_motion",
-                    "A playing video keeps counting even in a window, with no keyboard or mouse "
-                    "(only checked while you're idle, never over a fullscreen game)")
+        self.toggle(k, "Playing video counts as active", "screen_motion",
+                    "A video (even muted) or a call keeps counting in a window with no keyboard or mouse. "
+                    "Uses Windows' media controls and volume level, only while you're idle; music apps "
+                    "don't count")
 
     def page_privacy(self):
         app = self.app
@@ -4130,6 +4521,12 @@ class SettingsWin:
                         "Lock again after about a minute with no activity")
             r = self.row(k, "Lock now")
             self.button(r, "Lock", lambda: (app.lock(), self.close()))
+        r = self.row(k, "Recovery key",
+                     "Opens the F9 recovery panel if you forget your PIN. Making a new one replaces the old one."
+                     if app.cfg.get("recovery") else "Not made yet \u2014 made when you set a PIN or turn on "
+                     "Focus lock")
+        self.button(r, "New key" if app.cfg.get("recovery") else "Make one",
+                    lambda: (app.ensure_recovery_key(renew=True), self.show("privacy")))
         k = self.card()
         r = self.row(k, "Your data folder", BASE, first=True)
         self.button(r, "Open", app.open_folder)
@@ -4144,8 +4541,9 @@ class SettingsWin:
         self.button(r, "Check for updates", lambda: app.updater.check(True))
         self.toggle(k, "Check automatically", "auto_update", "When Task Master starts, then every 6 hours")
         k = self.card()
-        self.toggle(k, "Start with Windows", "startup", "Open Task Master when you sign in to Windows",
-                    set_startup, first=True)
+        self.toggle(k, "Start with Windows", "startup",
+                    "Open Task Master when you sign in to Windows (stays on while Focus lock is on)",
+                    app.set_startup_setting, first=True)
         self.toggle(k, "Start minimized", "start_minimized",
                     "When Windows starts it, Task Master waits in the tray (click the tray icon to show it)")
         r = self.row(k, "Restart Task Master")
@@ -4179,7 +4577,9 @@ POLICY_TEXT = """Task Master keeps everything on this PC.
 WHAT IT RECORDS (only on this computer)
 \u2022 Your tasks and reminders.
 \u2022 Screen time: which app is in front, its window title, and when you use the keyboard/mouse (to tell active from idle time).
-\u2022 Websites: the page titles from your browser window, matched to web addresses from your browser's own history file on this PC, so sites can be grouped by domain. History is only read, never changed.
+\u2022 Websites: the page titles from your browser window, matched to web addresses from the history file of the browser you are using, on this PC, so sites can be grouped by domain. History is only read in place, never copied or changed.
+\u2022 Playing video: whether a player reports "Playing" in the Windows media controls (only the play state and the app, not titles), and while you are idle the current Windows volume level (one number, like the volume mixer shows), to tell watching a video or being on a call from being away. No sound or picture is recorded.
+\u2022 PC working alone: while you are away, how busy the processor and network are (overall numbers only), to show downloads or rendering separately. This is never counted as your screen time.
 \u2022 Saved in:  %APPDATA%\\Task Master  (database + one JSON file per day). Nothing is uploaded.
 
 WHAT IT SENDS OVER THE INTERNET
@@ -4972,6 +5372,16 @@ class GoogleSync:
 #   on start (and every 6 h) ask GitHub for the latest release; if it is newer, offer it.
 #   The installer is checked against the SHA-256 published with the release before it runs.
 # ----------------------------------------------------------------------------
+def _github_url(url):
+    """Updates are only taken from this app's own GitHub releases, over HTTPS."""
+    try:
+        p = urlparse(url)
+        return p.scheme == "https" and p.hostname == "github.com" and \
+            p.path.startswith(f"/{GITHUB_REPO}/releases/download/")
+    except Exception:
+        return False
+
+
 def vtuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", v or "0")[:4])
 
@@ -5102,24 +5512,32 @@ class UpdateDialog:
 
     def _download(self):
         try:
-            dest = os.path.join(tempfile.gettempdir(), self.info["name"])
+            if not _github_url(self.info["url"]):
+                self.q.put(("err", "The update isn't on GitHub \u2014 not downloading it."))
+                return
+            dest = os.path.join(tempfile.gettempdir(), os.path.basename(self.info["name"]))
             http_bytes(self.info["url"], timeout=60, dest=dest,
                        progress=lambda g, t: setattr(self, "prog", (g, t or self.prog[1])))
-            if self.info.get("sums"):
+            # Only ever run an installer whose SHA-256 matches the checksum file of the same release.
+            want = None
+            if self.info.get("sums") and _github_url(self.info["sums"]):
                 sums = http_bytes(self.info["sums"], timeout=20).decode("utf-8", "replace")
-                want = None
                 for line in sums.splitlines():
                     parts = line.split()
                     if len(parts) >= 2 and parts[-1].lstrip("*") == self.info["name"]:
                         want = parts[0].lower()
-                h = hashlib.sha256()
-                with open(dest, "rb") as f:
-                    for b in iter(lambda: f.read(1 << 20), b""):
-                        h.update(b)
-                if want and h.hexdigest() != want:
+            h = hashlib.sha256()
+            with open(dest, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+            if not want or h.hexdigest() != want:
+                try:
                     os.remove(dest)
-                    self.q.put(("err", "The download was damaged (checksum mismatch). Try again later."))
-                    return
+                except OSError:
+                    pass
+                self.q.put(("err", "Couldn't verify the download (checksum missing or wrong). "
+                                   "Try again later, or download it from the GitHub page."))
+                return
             self.q.put(("ok", dest))
         except Exception as e:
             self.q.put(("err", f"Download failed: {e}"))
@@ -5144,6 +5562,7 @@ class UpdateDialog:
         self.t.update()
         try:
             global _mutex
+            guardian_pause()                          # Focus lock: let the installer replace the files
             if IS_WIN and _mutex:
                 kernel32.CloseHandle(_mutex)          # let the installer see that Task Master is closing
                 _mutex = None
@@ -5318,17 +5737,50 @@ class TrayIcon:
             pass
 
 
-DEV_PASS = "6969"
+class RecoveryKeyDialog:
+    """Shows a new recovery key once. Only its hash is kept, so it can't be shown again later."""
+    def __init__(self, app, key):
+        S = app.S
+        t = self.t = tk.Toplevel(app.root)
+        t.title("Task Master \u00b7 Recovery key")
+        t.configure(bg=BG)
+        dark_titlebar(t)
+        t.resizable(False, False)
+        t.attributes("-topmost", True)
+        pad = S(24)
+        tk.Label(t, text="Your recovery key", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad,
+                                                                                  pady=(pad, S(4)))
+        tk.Message(t, text="Write this down and keep it somewhere safe. If you forget your PIN, press F9 on "
+                           "Task Master and type this key to unlock it, remove the PIN, or turn Focus lock off.\n\n"
+                           "It is shown only now. You can make a new one any time in Settings \u2192 Privacy.",
+                   font=F["small"], fg=SUB, bg=BG, width=S(400), justify="left").pack(anchor="w", padx=pad)
+        mono = tkfont.Font(family="Consolas", size=max(14, S(16)), weight="bold")
+        box = tk.Entry(t, font=mono, fg=AMBER, bg=SURF2, relief="flat", justify="center",
+                       readonlybackground=SURF2)
+        box.insert(0, key)
+        box.config(state="readonly")                       # selectable, so it can be copied
+        box.pack(fill="x", padx=pad, pady=S(14), ipady=S(8))
+        ok = tk.Label(t, text="I've saved it", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8),
+                      cursor="hand2")
+        ok.pack(anchor="e", padx=pad, pady=(0, pad))
+        ok.bind("<Button-1>", lambda e: t.destroy())
+        pillify(ok, BLUE, "#6a9dff", radius=S(8))
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
+        t.lift(); t.focus_force()
 
 
 class DevPanel:
-    """Hidden developer panel (F9), gated by a password. Lets the owner recover: unlock the app,
-    turn the PIN lock off, or switch Focus lock off without the usual challenge."""
+    """Recovery panel (F9), opened with your own recovery key. Lets you recover if you forget your
+    PIN: unlock the app, turn the PIN lock off, or switch Focus lock off without the usual challenge.
+    There is no built-in password: without a recovery key it explains the other ways out."""
     def __init__(self, app):
         self.app = app
+        self.tries = 0
         S = app.S
         t = self.t = tk.Toplevel(app.root)
-        t.title("Task Master \u00b7 Developer")
+        t.title("Task Master \u00b7 Recovery")
         t.configure(bg=BG)
         dark_titlebar(t)
         t.resizable(False, False)
@@ -5365,13 +5817,26 @@ class DevPanel:
         if lg:
             self._lg = lg
             tk.Label(self.body, image=lg, bg=BG).pack()
-        tk.Label(self.body, text="Developer", font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
-        tk.Label(self.body, text="Enter the developer password.", font=F["small"], fg=SUB, bg=BG).pack()
+        tk.Label(self.body, text="Recovery", font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
+        if not self.app.cfg.get("recovery"):
+            tk.Message(self.body, text="No recovery key has been made on this PC yet.\n\n"
+                                       "Forgot your PIN? Close Task Master from the tray, open the data folder "
+                                       f"({BASE}), and in config.json set \"pin\" to \"\". Focus lock always "
+                                       "stops if you create a file named DISABLE_GUARDIAN.txt in that folder, "
+                                       "or uninstall Task Master.",
+                       font=F["small"], fg=SUB, bg=BG, width=S(360), justify="left").pack(pady=(S(6), 0))
+            close = tk.Label(self.body, text="Close", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(8),
+                             cursor="hand2")
+            close.pack(pady=(S(14), 0))
+            close.bind("<Button-1>", lambda e: self.t.destroy())
+            pillify(close, SURF2, HOVER, radius=S(8))
+            return
+        tk.Label(self.body, text="Type your recovery key.", font=F["small"], fg=SUB, bg=BG).pack()
         cell = tk.Frame(self.body, bg=SURF2, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
         cell.pack(pady=S(16))
-        big = tkfont.Font(font=F["h1"]); big.configure(size=S(16))
-        self.pw = tk.Entry(cell, show="\u25cf", font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
-                           relief="flat", bd=0, justify="center", width=10)
+        big = tkfont.Font(family="Consolas", size=max(12, S(14)))
+        self.pw = tk.Entry(cell, font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
+                           relief="flat", bd=0, justify="center", width=22)
         self.pw.pack(padx=S(14), pady=S(9))
         self.pw.focus_set()
         self.msg = tk.Label(self.body, text="", font=F["tiny"], fg=RED, bg=BG)
@@ -5384,16 +5849,31 @@ class DevPanel:
         self.pw.bind("<Return>", lambda e: self._check())
 
     def _check(self):
-        if self.pw.get() == DEV_PASS:
+        if str(self.pw["state"]) == "disabled":
+            return
+        if pin_verify(norm_recovery_key(self.pw.get()), self.app.cfg.get("recovery", "")):
             self._options()
-        else:
-            self.msg.config(text="Wrong password")
-            self.pw.delete(0, "end")
+            return
+        self.tries += 1
+        self.pw.delete(0, "end")
+        if self.tries % 5:
+            self.msg.config(text="Wrong recovery key")
+            return
+        self.pw.config(state="disabled")                   # 5 wrong tries: wait a little
+
+        def tick(n):
+            if not self.t.winfo_exists():
+                return
+            if n <= 0:
+                self.pw.config(state="normal"); self.msg.config(text=""); self.pw.focus_set(); return
+            self.msg.config(text=f"Too many tries \u2014 wait {n}s")
+            self.t.after(1000, lambda: tick(n - 1))
+        tick(30)
 
     def _options(self):
         app, S = self.app, self.app.S
         self._clear()
-        tk.Label(self.body, text="Developer options", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
+        tk.Label(self.body, text="Recovery options", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
         tk.Label(self.body, text="Recovery controls \u2014 use with care.", font=F["small"], fg=SUB,
                  bg=BG).pack(anchor="w", pady=(S(2), S(14)))
 
@@ -5429,7 +5909,7 @@ class DevPanel:
             fn()
             self.ok.config(text="Done \u2714")
         except Exception:
-            log("devpanel: " + traceback.format_exc())
+            log("recovery panel: " + traceback.format_exc())
             self.ok.config(text="Error (see log)", fg=RED)
 
     def _do_unlock(self):
@@ -5509,14 +5989,16 @@ class PinDialog:
         if self.mode == "remove":
             app.set_cfg("pin", "")
         else:
-            if len(vals.get("new", "")) != 4:
-                self.msg.config(text="PIN must be 4 digits"); return
+            if len(vals.get("new", "")) != 4 or not vals["new"].isdigit():
+                self.msg.config(text="PIN must be 4 digits (0\u20139)"); return
             if vals["new"] != vals["confirm"]:
                 self.msg.config(text="The two PINs don't match"); return
             app.set_cfg("pin", pin_hash(vals["new"]))
         self.t.grab_release(); self.t.destroy()
         if self.on_done:
             self.on_done()
+        if self.mode == "set":
+            app.ensure_recovery_key()
 
 
 class HardCloseAgree:
@@ -5536,8 +6018,9 @@ class HardCloseAgree:
                 "\u2022  To close Task Master you must correctly type three separate 20-character codes. One "
                 "mistake adds a 1-minute wait, and there is a 30-second wait between codes.\n"
                 "\u2022  A second helper program, \u201cTask Master Guardian\u201d, runs in the background and "
-                "re-opens Task Master if it is closed any other way \u2013 including from Task Manager, and after "
-                "you restart the PC.\n"
+                "re-opens Task Master if it is closed any other way \u2013 including from Task Manager.\n"
+                "\u2022  \u201cStart with Windows\u201d stays on, so Task Master comes back after you restart the "
+                "PC. Your own setting is put back when Focus lock is turned off.\n"
                 "\u2022  The guardian is a normal, openly named program (not hidden or disguised). You can always "
                 "stop everything by uninstalling Task Master, or with the recovery file described in the README.\n\n"
                 "Turning Focus lock back OFF also needs the three-code test.")
@@ -5670,6 +6153,8 @@ class App:
         self.lock_frame = None
         self._pin_buf = ""
         self._quitting = False
+        self._fs_glass = False
+        self._json_sig = {}
         self.last_active = time.time()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -5737,17 +6222,22 @@ class App:
         set_low_priority()
         self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
         self.root.bind("<Key>", self._lock_keypress, add="+")    # PIN typing (window level)
-        self.root.bind("<F9>", lambda e: self.open_dev(), add="+")   # hidden developer panel
+        self.root.bind("<F9>", lambda e: self.open_dev(), add="+")   # recovery panel (needs the recovery key)
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
         self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
+        remove_old_guardian_startup()                   # 2.2.x entry: not used any more
+        try:
+            os.remove(GUARD_PAUSE)                      # a restart / update finished
+        except OSError:
+            pass
         if self.cfg.get("hard_close") and IS_WIN:
             for f in (GUARD_OFF, GUARD_PANIC):
                 try:
                     os.remove(f)
                 except OSError:
                     pass
-            set_guardian_startup(True)
+            self._focus_startup(True)
             if not mutex_alive(GUARD_MUTEX):
                 spawn_guardian()
         try:
@@ -5781,7 +6271,11 @@ class App:
         r.geometry(f"{W}x{H}+{x}+{y}")
         self.cv = tk.Canvas(r, bg=BG, highlightthickness=0, bd=0, width=W, height=H)
         self.cv.pack(fill="both", expand=True)
-        self.bgshape = self.cv.create_rectangle(0, 0, W - 1, H - 1, fill=BG, outline="" if WIN11 else BORDER)
+        self.bgshape = self.cv.create_rectangle(0, 0, W - 1, H - 1, fill=BG, outline="" if WIN11 or IS_WIN else BORDER)
+        self.bgring = None
+        if IS_WIN and not WIN11:                     # Windows 10: thin rounded border, matching the shape
+            rr = win10_radius(r)
+            self.bgring = round_rect(self.cv, 0, 0, W - 1, H - 1, rr, fill="", outline=BORDER)
         pad = S(10)
         self.inner = tk.Frame(self.cv, bg=BG)
         self.inner_win = self.cv.create_window(pad, pad, anchor="nw", window=self.inner,
@@ -5801,6 +6295,8 @@ class App:
         self.h_date.pack(anchor="w")
         right = tk.Frame(hd, bg=BG)
         right.pack(side="right", before=hd.winfo_children()[0])     # icons get their space first
+        self.h_bar, self.h_right, self._hfonts = hd, right, {}
+        hd.bind("<Configure>", lambda e: self.fit_header(), add="+")
         self.btn_more = self.icon_btn(right, "more", self.menu)
         self.btn_cal = self.icon_btn(right, "cal", self.open_calendar)
         self.btn_screen = self.icon_btn(right, "clock", lambda: self.set_view("screen"))
@@ -5829,6 +6325,30 @@ class App:
         r.bind("<Enter>", self.on_hover, add="+")
         r.bind("<Button-1>", lambda e: self.grab_focus(), add="+")
         self.set_view(c.get("view", "tasks"))
+
+    def fit_header(self):
+        """Shrink the header title a little when the icons / Sign in leave too little room, so it is
+        never cut off (it used to show as "creen tim")."""
+        try:
+            hd = self.h_bar
+            logo = self.h_logo.winfo_reqwidth() + self.S(8) if getattr(self, "h_logo", None) else 0
+            avail = hd.winfo_width() - self.h_right.winfo_reqwidth() - logo - self.S(10)
+            if avail <= 10:
+                return
+            text = self.h_title.cget("text")
+            fam = F["h1"][0]
+            pick = None
+            for size in (15, 14, 13, 12, 11, 10):
+                f = self._hfonts.get(size)
+                if f is None:
+                    f = self._hfonts[size] = tkfont.Font(family=fam, size=size)
+                pick = f
+                if f.measure(text) <= avail:
+                    break
+            if str(self.h_title.cget("font")) != str(pick):
+                self.h_title.config(font=pick)
+        except (tk.TclError, AttributeError):
+            pass
 
     def icon_btn(self, parent, name, cmd):
         # In Graphics mode the gaps around an icon are see-through (click-through), so give each icon a
@@ -5906,6 +6426,7 @@ class App:
         self.btn_tasks.config(fg=self.btn_tasks.base_fg)
         self.btn_screen.config(fg=self.btn_screen.base_fg)
         self.h_title.config(text="Today" if v == "tasks" else "Screen time")
+        self.root.after_idle(self.fit_header)
         save_cfg(self.cfg)
         self.refresh_view()
 
@@ -6001,7 +6522,7 @@ class App:
         active = max(0, row["active_secs"])
         self.tc_total.config(text=fmt_dur(active))
         top = self.store.top_apps(day, 1)
-        idle = max(0, row["on_secs"] - active)
+        idle = max(0, row["on_secs"] - active - row["busy_secs"])
         self.tc_sub.config(text=(f"Top: {top[0][0][:16]} \u00b7 {fmt_dur(top[0][1])}" if top else "Tracking\u2026")
                            + f"   Idle {fmt_dur(idle)}")
         hours = self.store.hourly(day)
@@ -6011,7 +6532,7 @@ class App:
         mx = max(max(hours), 900)
         bw = w / 24
         cur = dt.datetime.now().hour
-        base = h - S(10)
+        base = h - S(14)
         for i, v in enumerate(hours):
             bh = (v / mx) * (base - 2)
             x0 = i * bw + 0.5
@@ -6019,7 +6540,7 @@ class App:
                                fill=BLUE if i == cur else "#3a4352", outline="")
         c.create_line(0, base, w, base, fill=SURF2)
         for i, lab in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
-            c.create_text(i * bw, h - S(4), text=lab, fill=DIM, font=F["tiny"], anchor="w")
+            c.create_text(i * bw, h - S(6), text=lab, fill=DIM, font=F["tiny"], anchor="w")
 
     def task_row(self, parent, t, now, show_date=False, bg=SURF, on_bg=BG, bucket=False):
         S = self.S
@@ -6196,31 +6717,112 @@ class App:
                 self.play("ping")
         self.refresh_all()
 
-    def refresh_screen(self):
+    # what you're doing right now (Tracker.state) -> label, colour
+    STATE_LOOK = {"active": ("Using now", BLUE), "media": ("Watching now", PURPLE),
+                  "busy": ("PC working alone", AMBER), "away": ("Away", "#6b7383")}
+
+    def update_state_pill(self):
+        """Cheap: only re-colours the small "now" pill when the state changed (called every 2 s)."""
+        lbl = getattr(self, "s_state", None)
+        st = self.tracker.state
+        if lbl is None or getattr(self, "_pill_state", None) == st:
+            return
+        try:
+            if not lbl.winfo_exists():
+                return
+            text, col = self.STATE_LOOK.get(st, self.STATE_LOOK["away"])
+            lbl.config(text="\u25cf " + text, fg=col, image="", padx=self.S(9), pady=self.S(3))
+            lbl.base_fg = col
+            pillify(lbl, SURF, SURF)                     # rounded pill sized to the new text
+            self._pill_state = st
+        except tk.TclError:
+            pass
+
+    def refresh_screen(self, force=False):
         S = self.S
         self.tracker.flush()
-        sa = self.s_scroll
-        sa.clear()
-        inner = sa.inner
         day = dt.date.today().strftime("%Y-%m-%d")
         row = self.store.day_row(day)
         active, on = max(0, row["active_secs"]), max(0, row["on_secs"])
-        tk.Label(inner, text=fmt_dur(active), font=F["big"], fg=TXT, bg=BG).pack(anchor="w", padx=S(8))
-        tk.Label(inner, text="Active screen time today (real input, idle removed)", font=F["small"], fg=SUB,
-                 bg=BG).pack(anchor="w", padx=S(8))
+        media, busy = min(row["media_secs"], active), row["busy_secs"]
+        using = max(0.0, active - media)
+        idle = max(0.0, on - active - busy)
+        # nothing on screen would change (e.g. you're away): skip the rebuild entirely
+        sig = (day, int(active // 20), int(on // 60), int(busy // 30), tuple(sorted(self.web_open)),
+               self.cfg.get("all_apps", False), self.cfg.get("all_sites", False), int(time.time() // 900))
+        if not force and sig == getattr(self, "_screen_sig", None):
+            return
+        self._screen_sig = sig
+        sa = self.s_scroll
+        sa.clear()
+        inner = sa.inner
+        cw = S(self.cfg["w"]) - S(20) - S(20)
+        C_USE, C_WATCH, C_BUSY, C_IDLE = BLUE, PURPLE, AMBER, "#3a4352"
+
+        # ---- headline: total + what you're doing now
+        top = tk.Frame(inner, bg=BG)
+        top.pack(fill="x", padx=S(8))
+        tk.Label(top, text=fmt_dur(active), font=F["big"], fg=TXT, bg=BG).pack(side="left")
+        self.s_state = tk.Label(top, text="", font=F["tiny_b"], bg=BG, padx=S(9), pady=S(3))
+        self.s_state.pack(side="right", anchor="center")
+        self._pill_state = None
+        self.update_state_pill()
+        yday = self.store.day_row((dt.date.today() - dt.timedelta(days=1)).isoformat())["active_secs"]
+        diff = active - max(0, yday)
+        if yday >= 600 and abs(diff) >= 300:
+            cmp_ = f"  \u00b7  {fmt_dur(abs(diff))} {'more' if diff > 0 else 'less'} than yesterday"
+        else:
+            cmp_ = ""
+        tk.Label(inner, text="Screen time today" + cmp_, font=F["small"], fg=SUB, bg=BG).pack(anchor="w",
+                                                                                             padx=S(8))
+
+        # ---- where the day went: one bar + a plain-language legend
+        parts = [(using, C_USE, "Using", "keyboard & mouse"),
+                 (media, C_WATCH, "Watching", "video, call or game"),
+                 (busy, C_BUSY, "PC alone", "downloads, rendering \u00b7 not counted"),
+                 (idle, C_IDLE, "Idle", "PC on, nobody using it")]
+        bar = tk.Canvas(inner, width=cw, height=S(10), bg=BG, highlightthickness=0)
+        bar.pack(padx=S(8), pady=(S(12), S(6)), anchor="w")
+        tot = sum(p[0] for p in parts)
+        if tot <= 0:
+            bar.create_rectangle(0, 0, cw, S(10), fill=SURF2, outline="")
+        else:
+            x = 0.0
+            shown = [p for p in parts if p[0] / tot * cw >= 1]
+            for k, (v, col, _, _) in enumerate(shown):
+                wv = v / tot * cw
+                bar.create_rectangle(x, 0, x + wv - (S(2) if k < len(shown) - 1 else 0), S(10), fill=col,
+                                     outline="")
+                x += wv
+        for v, col, name, hint in parts:
+            if name in ("Watching", "PC alone") and v < 60:
+                continue                                   # keep it short when there's nothing to say
+            lr = tk.Frame(inner, bg=BG)
+            lr.pack(fill="x", padx=S(8), pady=S(1))
+            tk.Label(lr, text="\u25cf", font=F["small"], fg=col, bg=BG).pack(side="left")
+            tk.Label(lr, text=name, font=F["small_b"], fg=TXT, bg=BG).pack(side="left", padx=(S(4), 0))
+            tk.Label(lr, text=hint, font=F["tiny"], fg=DIM, bg=BG).pack(side="left", padx=(S(6), 0))
+            tk.Label(lr, text=fmt_dur(v), font=F["small_b"], fg=TXT if name != "Idle" else SUB,
+                     bg=BG).pack(side="right")
+
         cards = tk.Frame(inner, bg=BG)
         cards.pack(fill="x", padx=S(5), pady=(S(10), 0))
-        for label, val in (("PC on", fmt_dur(on)), ("Idle", fmt_dur(max(0, on - active))),
-                           ("First use", fmt_time(row["first_ts"]) if row["first_ts"] else "\u2013")):
+        for label, val in (("PC on", fmt_dur(on)),
+                           ("Started", fmt_time(row["first_ts"]) if row["first_ts"] else "\u2013"),
+                           ("Last used", fmt_time(row["last_ts"]) if row["last_ts"] else "\u2013")):
             fr = tk.Frame(cards, bg=SURF)
             fr.pack(side="left", fill="x", expand=True, padx=S(3))
             tk.Label(fr, text=val, font=F["semi"], fg=TXT, bg=SURF).pack(anchor="w", padx=S(10), pady=(S(7), 0))
             tk.Label(fr, text=label, font=F["tiny"], fg=SUB, bg=SURF).pack(anchor="w", padx=S(10), pady=(0, S(7)))
 
-        # hourly
-        self.section(inner, "By hour", top=14)
+        # ---- by hour (stacked: using / watching); point at a bar to see its numbers
         hours = self.store.hourly(day)
-        cw = S(self.cfg["w"]) - S(20) - S(20)
+        hmedia, hbusy = self.store.hour_states(day)
+        hd = tk.Frame(inner, bg=BG)
+        hd.pack(fill="x", padx=S(8), pady=(S(14), S(3)))
+        tk.Label(hd, text="BY HOUR", font=F["tiny_b"], fg=DIM, bg=BG).pack(side="left")
+        tip = tk.Label(hd, text="point at a bar", font=F["tiny"], fg=DIM, bg=BG)
+        tip.pack(side="right")
         chh = S(62)
         hc = tk.Canvas(inner, width=cw, height=chh + S(16), bg=BG, highlightthickness=0)
         hc.pack(padx=S(8), anchor="w")
@@ -6228,13 +6830,33 @@ class App:
         bw = cw / 24
         cur = dt.datetime.now().hour
         for i, v in enumerate(hours):
-            bh = (v / mx) * chh
-            x0 = i * bw + 1
-            hc.create_rectangle(x0, chh - max(bh, 1 if v else 0), x0 + bw - 2, chh,
-                                fill=BLUE if i == cur else "#3a4352", outline="")
+            if v <= 0:
+                continue
+            wv = min(hmedia[i], v)
+            x0, x1 = i * bw + 1, i * bw + bw - 1
+            h_all = max(2, v / mx * chh)
+            h_w = h_all * (wv / v) if v else 0
+            hc.create_rectangle(x0, chh - h_all, x1, chh - h_w, fill=C_USE, outline="")
+            if h_w >= 1:
+                hc.create_rectangle(x0, chh - h_w, x1, chh, fill=C_WATCH, outline="")
         hc.create_line(0, chh, cw, chh, fill=SURF2)
         for i, lab in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
             hc.create_text(i * bw + 1, chh + S(8), text=lab, fill=DIM, font=F["tiny"], anchor="w")
+        hc.create_text(cur * bw + bw / 2, chh + S(8), text="\u25b2", fill=TXT, font=F["tiny"])
+
+        def hour_tip(e):
+            i = max(0, min(23, int(e.x // bw)))
+            a = dt.time(i).strftime("%I %p").lstrip("0")
+            b = dt.time((i + 1) % 24).strftime("%I %p").lstrip("0")
+            extra = []
+            if hmedia[i] >= 60:
+                extra.append(f"{fmt_dur(hmedia[i])} watching")
+            if hbusy[i] >= 60:
+                extra.append(f"PC alone {fmt_dur(hbusy[i])}")
+            tip.config(text=f"{a}\u2013{b}:  {fmt_dur(hours[i])}" + (f"  ({', '.join(extra)})" if extra else ""),
+                       fg=TXT)
+        hc.bind("<Motion>", hour_tip)
+        hc.bind("<Leave>", lambda e: tip.config(text="point at a bar", fg=DIM))
 
         def bar_rows(items, colors, kind):
             mxv = max((s for _, s in items), default=1) or 1
@@ -6248,7 +6870,8 @@ class App:
                 l1.pack(side="left")
                 l3 = tk.Label(top, text=G("right"), font=F["icon_s"], fg=DIM, bg=BG)
                 l3.pack(side="right", padx=(S(4), 0))
-                l2 = tk.Label(top, text=fmt_dur_s(secs) if secs < 3600 else fmt_dur(secs), font=F["small"],
+                pct = f"{secs / active * 100:.0f}%  " if active and secs / active >= 0.01 else ""
+                l2 = tk.Label(top, text=pct + (fmt_dur_s(secs) if secs < 3600 else fmt_dur(secs)), font=F["small"],
                               fg=SUB, bg=BG)
                 l2.pack(side="right")
                 bc = tk.Canvas(fr, height=S(5), bg=BG, highlightthickness=0)
@@ -6269,43 +6892,63 @@ class App:
                     w.bind("<Enter>", lambda e, ws=ws: [x.config(bg=SURF) for x in ws])
                     w.bind("<Leave>", lambda e, ws=ws: [x.config(bg=BG) for x in ws])
 
+        def more_link(key, n_hidden, what):
+            on_ = self.cfg.get(key, False)
+            l = tk.Label(inner, text=("Show less \u25b4" if on_ else f"Show all  \u00b7  {n_hidden} more {what} \u25be"),
+                         font=F["tiny_b"], fg=BLUE, bg=BG, cursor="hand2")
+            l.pack(anchor="w", padx=S(8), pady=(S(2), 0))
+            l.bind("<Button-1>", lambda e: (self.set_cfg(key, not on_), self.refresh_screen(force=True)))
+
+        TOP_N = 6
         self.section(inner, "Apps  \u00b7  click one for full details", top=14)
         apps = self.store.top_apps(day)
         if apps:
-            bar_rows(apps, PALETTE, "app")
+            bar_rows(apps if self.cfg.get("all_apps") else apps[:TOP_N], PALETTE, "app")
+            if len(apps) > TOP_N:
+                more_link("all_apps", len(apps) - TOP_N, "apps")
         else:
             tk.Label(inner, text="Collecting\u2026 use your PC for a minute.", font=F["small"], fg=DIM,
                      bg=BG).pack(anchor="w", padx=S(8))
         self.section(inner, "Websites  \u00b7  \u25b8 open folder  \u00b7  \u203a details", top=14)
-        self.urlbook.refresh(min_gap=300)
         tree = web_tree(web_sessions(self, day))
         if tree:
-            self.web_rows(inner, tree, day)
+            self.web_rows(inner, tree if self.cfg.get("all_sites") else tree[:TOP_N], day)
+            if len(tree) > TOP_N:
+                more_link("all_sites", len(tree) - TOP_N, "sites")
         else:
             tk.Label(inner, text="No browser time yet.", font=F["small"], fg=DIM, bg=BG).pack(anchor="w",
                                                                                             padx=S(8))
-        # week
-        self.section(inner, "Last 7 days", top=14)
-        self._screen_inner = inner
+        # ---- last 7 days (stacked using / watching) + daily average
         days = [(dt.date.today() - dt.timedelta(days=6 - i)) for i in range(7)]
-        vals = self.store.week([d.strftime("%Y-%m-%d") for d in days])
+        wk = self.store.week_states([d.strftime("%Y-%m-%d") for d in days])
+        used = [v for v, _ in wk[:-1] if v > 0]
+        hd = tk.Frame(inner, bg=BG)
+        hd.pack(fill="x", padx=S(8), pady=(S(14), S(3)))
+        tk.Label(hd, text="LAST 7 DAYS", font=F["tiny_b"], fg=DIM, bg=BG).pack(side="left")
+        if used:
+            tk.Label(hd, text=f"avg {fmt_dur(sum(used) / len(used))} a day", font=F["tiny"], fg=SUB,
+                     bg=BG).pack(side="right")
+        self._screen_inner = inner
         wc = tk.Canvas(inner, width=cw, height=S(96), bg=BG, highlightthickness=0)
         wc.pack(padx=S(8), pady=(0, S(10)), anchor="w")
-        mxw = max(max(vals), 3600)
+        mxw = max(max(v for v, _ in wk), 3600)
         slot = cw / 7
         bh_max = S(58)
-        for i, (d, v) in enumerate(zip(days, vals)):
+        base = S(14) + bh_max
+        for i, (d, (v, wv)) in enumerate(zip(days, wk)):
             x0 = i * slot + slot * 0.2
             x1 = i * slot + slot * 0.8
             h = (v / mxw) * bh_max
-            col = BLUE if i == 6 else "#3a4352"
-            wc.create_rectangle(x0, S(14) + bh_max - max(h, 1 if v else 0), x1, S(14) + bh_max, fill=col,
-                                outline="")
             if v:
-                wc.create_text((x0 + x1) / 2, S(14) + bh_max - h - S(7),
+                h = max(h, 2)
+                hw = h * min(1.0, wv / v)
+                wc.create_rectangle(x0, base - h, x1, base - hw, fill=C_USE if i == 6 else "#4a5568", outline="")
+                if hw >= 1:
+                    wc.create_rectangle(x0, base - hw, x1, base, fill=C_WATCH if i == 6 else "#6b5b95", outline="")
+                wc.create_text((x0 + x1) / 2, base - h - S(7),
                                text=(f"{v / 3600:.1f}h" if v >= 3600 else f"{int(v // 60)}m"),
-                               fill=SUB, font=F["tiny"])
-            wc.create_text((x0 + x1) / 2, S(14) + bh_max + S(12), text=f"{d:%a}"[:2],
+                               fill=TXT if i == 6 else SUB, font=F["tiny"])
+            wc.create_text((x0 + x1) / 2, base + S(12), text="Today" if i == 6 else f"{d:%a}"[:2],
                            fill=TXT if i == 6 else DIM, font=F["tiny_b"] if i == 6 else F["tiny"])
         sa.commit()
 
@@ -6386,7 +7029,7 @@ class App:
             self.web_open.discard(key)
         else:
             self.web_open.add(key)
-        self.refresh_screen()
+        self.refresh_screen(force=True)
 
     # ---------- windows / menus ----------
     def open_add(self, date=None):
@@ -6402,6 +7045,14 @@ class App:
             except tk.TclError:
                 pass
         self.cal_wins = [CalendarWin(self)]
+
+    def ensure_recovery_key(self, renew=False):
+        """Make a recovery key (shown once) if there isn't one yet, or a new one when asked."""
+        if self.cfg.get("recovery") and not renew:
+            return
+        key = new_recovery_key()
+        self.set_cfg("recovery", pin_hash(norm_recovery_key(key)))
+        self.root.after(200, lambda: RecoveryKeyDialog(self, key))
 
     def open_dev(self):
         if getattr(self, "_dev", None) and self._dev.t.winfo_exists():
@@ -6464,10 +7115,12 @@ class App:
         """Start a fresh copy of Task Master, then close this one."""
         try:
             global _mutex
+            guardian_pause()                         # Focus lock: don't let the guardian start a 2nd copy
             if IS_WIN and _mutex:
                 kernel32.CloseHandle(_mutex)
                 _mutex = None
-            args = [SCRIPT] if FROZEN else [pythonw_exe(), SCRIPT]
+            # --restart: the new copy must not "take over" (force-close) this one; it closes by itself
+            args = [SCRIPT, "--restart"] if FROZEN else [pythonw_exe(), SCRIPT, "--restart"]
             subprocess.Popen(args, close_fds=True, cwd=APP_DIR,
                              creationflags=(0x00000008 | 0x00000200) if IS_WIN else 0)
         except Exception:
@@ -6487,6 +7140,7 @@ class App:
             self.h_avatar.pack_forget()
             if g is not None and not self.h_signin.winfo_ismapped():
                 self.h_signin.pack(side="right", padx=(0, self.S(6)))
+        self.root.after_idle(self.fit_header)
 
     def _glassify(self, e):
         """Graphics mode: give a newly opened window the same frosted glass (once)."""
@@ -6577,6 +7231,38 @@ class App:
         PopupMenu(self, items, x, y)
 
     # ---------- settings actions ----------
+    def _focus_startup(self, on):
+        """Focus lock keeps the normal "Start with Windows" entry on (so it survives a restart of the
+        PC) and puts your own choice back when it is turned off."""
+        if on:
+            if self.cfg.get("startup_before_focus") is None:
+                self.cfg["startup_before_focus"] = bool(self.cfg.get("startup"))
+            self.cfg["startup"] = True
+            save_cfg(self.cfg)
+            if not startup_enabled():
+                set_startup(True)
+        else:
+            before = self.cfg.get("startup_before_focus")
+            if before is not None:
+                self.cfg["startup"] = bool(before)
+                self.cfg["startup_before_focus"] = None
+                save_cfg(self.cfg)
+                set_startup(bool(before))
+
+    def set_startup_setting(self, v):
+        """The "Start with Windows" switch in Settings."""
+        if not v and self.cfg.get("hard_close"):
+            self.set_cfg("startup", True)                  # stays on while Focus lock is on
+            set_startup(True)
+            self.notifier.notify("Focus lock", "Start with Windows stays on",
+                                 "It goes back to your choice when you turn Focus lock off.", AMBER, "ring",
+                                 sound=False)
+            return False
+        set_startup(v)
+        if self.cfg.get("hard_close"):
+            self.cfg["startup_before_focus"] = bool(v)
+        return True
+
     def enable_hard_close(self):
         self.set_cfg("hard_close", True)
         if IS_WIN:
@@ -6585,14 +7271,15 @@ class App:
                     os.remove(f)
                 except OSError:
                     pass
-            set_guardian_startup(True)
+            self._focus_startup(True)
             if not mutex_alive(GUARD_MUTEX):
                 spawn_guardian()
+        self.ensure_recovery_key()
 
     def disable_hard_close(self):
         self.set_cfg("hard_close", False)
         if IS_WIN:
-            set_guardian_startup(False)
+            self._focus_startup(False)
             try:
                 open(GUARD_OFF, "w").close()
             except OSError:
@@ -6617,6 +7304,10 @@ class App:
         self.root.geometry(f"{W}x{H}")
         self.cv.config(width=W, height=H)
         self.cv.coords(self.bgshape, 0, 0, W - 1, H - 1)
+        if self.bgring:
+            rr = win10_radius(self.root)
+            self.cv.coords(self.bgring, rr, 0, W - 1 - rr, 0, W - 1, 0, W - 1, rr, W - 1, H - 1 - rr, W - 1, H - 1,
+                           W - 1 - rr, H - 1, rr, H - 1, 0, H - 1, 0, H - 1 - rr, 0, rr, 0, 0)
         pad = S(10)
         self.cv.itemconfigure(self.inner_win, width=W - 2 * pad, height=H - 2 * pad)
         save_cfg(self.cfg)
@@ -6879,6 +7570,17 @@ class App:
         try:
             self.tracker.tick()
             self.ticks += 1
+            if self.visible and self.cfg.get("view") == "screen":
+                self.update_state_pill()
+            # Graphics mode: no blur while a fullscreen game / video covers the screen (it can't be seen
+            # anyway) -> the GPU is left entirely to the game. The blur comes back when you leave it.
+            fs = self.tracker.fullscreen
+            if GRAPHICS and self.glass and fs != self._fs_glass:
+                self._fs_glass = fs
+                if fs:
+                    self.glass.lighten()
+                else:
+                    self.glass.settle()
             if self.ticks % 8 == 0:
                 self.check_tasks()
             if self.ticks % 15 == 0:
@@ -6886,8 +7588,8 @@ class App:
             if self.ticks % 60 == 0:
                 self.save_json()
             if self.ticks % 30 == 0 and not self.tracker.fullscreen:
-                if self.visible:
-                    self.refresh_view()
+                if self.visible and self.root.winfo_viewable():
+                    self.refresh_view()             # skips itself when nothing on screen would change
                 self.tray.update_tip()
             if self.ticks % 5 == 0 and self.cfg.get("pin_mode") in ("desktop", "bottom"):
                 self.push_bottom()          # safety net (does nothing unless the position is wrong)
@@ -6896,7 +7598,7 @@ class App:
                 self.lock()
             if self.cfg.get("hard_close") and IS_WIN and not self._quitting \
                     and self.ticks % 3 == 0 and not os.path.exists(GUARD_PANIC) \
-                    and not mutex_alive(GUARD_MUTEX):
+                    and not _guardian_paused() and not mutex_alive(GUARD_MUTEX):
                 spawn_guardian()
             self.notifier.pump()
             self.gsync.tick()
@@ -6905,7 +7607,7 @@ class App:
                 self.store.generate()
             if dt.date.today() != self.cur_day:
                 self.tracker.flush()
-                self.save_json(self.cur_day.isoformat())     # finish yesterday's file
+                self.save_json(self.cur_day.isoformat(), force=True)     # finish yesterday's file
                 self.cur_day = dt.date.today()
                 self.store.generate()
                 self.refresh_all()
@@ -6918,9 +7620,16 @@ class App:
         for w in [self.root] + [x for x in self.root.winfo_children() if isinstance(x, tk.Toplevel)]:
             set_capture_hidden(w, hide)
 
-    def save_json(self, day=None):
+    def save_json(self, day=None, force=False):
+        day = day or dt.date.today().isoformat()
         try:
-            export_day_json(self, day or dt.date.today().isoformat())
+            row = self.store.day_row(day)
+            sig = (int(row["active_secs"] // 60), int(row["on_secs"] // 600), int(row["busy_secs"] // 300),
+                   self.store.changed_at)
+            if not force and self._json_sig.get(day) == sig:
+                return                              # nothing new since the last save (e.g. you're away)
+            export_day_json(self, day)
+            self._json_sig[day] = sig
         except Exception:
             log(traceback.format_exc())
 
@@ -6968,25 +7677,29 @@ class App:
         f.place(x=0, y=0, relwidth=1, relheight=1)
         f.lift()
         f.bind("<Button-1>", lambda e: self._focus_lock())   # click anywhere -> ready to type
-        box = tk.Frame(f, bg=LB)
+        # Graphics mode: the PIN prompt sits on a solid card, so it stays readable on any wallpaper
+        # (on bare glass, light wallpapers made the white text hard to see).
+        CB = "#171a20" if GRAPHICS else LB
+        box = tk.Frame(f, bg=CB, padx=S(22) if GRAPHICS else 0, pady=S(18) if GRAPHICS else 0)
         box.place(relx=0.5, rely=0.5, anchor="center")
         lg = self.logo_img(44)
         if lg:
             self._lock_logo = lg
-            tk.Label(box, image=lg, bg=LB).pack(pady=(0, S(10)))
-        tk.Label(box, text="Enter your PIN", font=F["h1"], fg=TXT, bg=LB).pack()
-        tk.Label(box, text="Type your 4-digit PIN", font=F["small"], fg=SUB, bg=LB).pack(pady=(S(2), 0))
-        dots = tk.Frame(box, bg=LB)
+            tk.Label(box, image=lg, bg=CB).pack(pady=(0, S(10)))
+        tk.Label(box, text="Enter your PIN", font=F["h1"], fg=TXT, bg=CB).pack()
+        tk.Label(box, text="Type your 4-digit PIN", font=F["small"], fg=SUB, bg=CB).pack(pady=(S(2), 0))
+        dots = tk.Frame(box, bg=CB)
         dots.pack(pady=S(16))
         self._dots = []
         for i in range(4):
-            d = tk.Canvas(dots, width=S(18), height=S(18), bg=LB, highlightthickness=0)
+            d = tk.Canvas(dots, width=S(18), height=S(18), bg=CB, highlightthickness=0)
             d.pack(side="left", padx=S(8))
             self._dots.append(d)
-        self._dot_bg = LB
+        self._dot_bg = CB
         self._paint_dots()
-        self._lock_msg = tk.Label(box, text="", font=F["small"], fg=RED, bg=LB)
+        self._lock_msg = tk.Label(box, text="", font=F["small"], fg=RED, bg=CB)
         self._lock_msg.pack(pady=(S(6), 0))
+        tk.Label(box, text="Forgot your PIN? Press F9", font=F["tiny"], fg=DIM, bg=CB).pack(pady=(S(4), 0))
         # clicking anywhere on the lock screen makes it ready for typing
         for w in [f, box] + list(box.winfo_children()) + list(dots.winfo_children()):
             w.bind("<Button-1>", lambda e: self._focus_lock(force=True), add="+")
@@ -7087,7 +7800,6 @@ class App:
             try:
                 if authorized_off:
                     open(GUARD_OFF, "w").close()      # tell the guardian this exit is on purpose
-                    set_guardian_startup(False)
             except OSError:
                 pass
         try:
@@ -7098,7 +7810,7 @@ class App:
         try:
             self.tracker.close_all()
             self.tracker.flush()
-            self.save_json()
+            self.save_json(force=True)
         except Exception:
             log(traceback.format_exc())
         try:
@@ -7175,11 +7887,22 @@ def main():
                 ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
-        if "--startup" not in sys.argv:
-            take_over_old_instance()        # opening Task Master again = restart it
+        cfg = load_cfg()
+        # opening Task Master again = restart it. Not after our own restart (the old copy closes by
+        # itself), and not while Focus lock is on (closing it is meant to need the code test).
+        if "--startup" not in sys.argv and "--restart" not in sys.argv and not cfg.get("hard_close"):
+            take_over_old_instance()
         global _mutex
-        _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        if ctypes.get_last_error() == 183:   # already running
+        for attempt in range(10):
+            _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+            if ctypes.get_last_error() != 183:
+                break
+            kernel32.CloseHandle(_mutex)
+            _mutex = None
+            if "--restart" not in sys.argv:
+                return                       # already running
+            time.sleep(0.5)                  # restart: wait for the old copy to finish closing
+        else:
             return
     migrate_old_install()
     try:

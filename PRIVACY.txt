@@ -5,7 +5,9 @@ Task Master keeps everything on this PC.
 WHAT IT RECORDS (only on this computer)
 • Your tasks and reminders.
 • Screen time: which app is in front, its window title, and when you use the keyboard/mouse (to tell active from idle time).
-• Websites: the page titles from your browser window, matched to web addresses from your browser's own history file on this PC, so sites can be grouped by domain. History is only read, never changed.
+• Websites: the page titles from your browser window, matched to web addresses from the history file of the browser you are using, on this PC, so sites can be grouped by domain. History is only read in place, never copied or changed.
+• Playing video: whether a player reports "Playing" in the Windows media controls (only the play state and the app, not titles), and while you are idle the current Windows volume level (one number, like the volume mixer shows), to tell watching a video or being on a call from being away. No sound or picture is recorded.
+• PC working alone: while you are away, how busy the processor and network are (overall numbers only), to show downloads or rendering separately. This is never counted as your screen time.
 • Saved in:  %APPDATA%\Task Master  (database + one JSON file per day). Nothing is uploaded.
 
 WHAT IT SENDS OVER THE INTERNET
