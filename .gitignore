@@ -14,3 +14,4 @@ data/
 google_token.bin
 google_client.json
 client_secret*.json
+developer.md
