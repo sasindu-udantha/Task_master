@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -452,20 +452,26 @@ def pin_verify(pin, stored):
         return False
 
 
-# ---- Recovery key -----------------------------------------------------------
-# Made on this PC when you first set a PIN or turn on Focus lock, shown to you once, and stored
-# only as a salted hash (like the PIN). It opens the F9 recovery panel if you forget your PIN.
-# There is no built-in master password.
-_RK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+# ---- Developer mode (owner's QA tool) --------------------------------------
+# F9 opens the developer options only when a file named developer.md sits in the program folder
+# (e.g. %LOCALAPPDATA%\Programs\Task Master) and contains the developer key. The installer never
+# ships that file. Only a hash of the key is in this (public) source code, never the key itself.
+DEV_KEY_SHA256 = "5a539549d0d3d9a375c24f10c7c224de8e37a32a783dee640709e972f97c12ef"
+PIN_RESET_WAIT = 3600                                # "Forgot your PIN?" -> wait one hour
 
 
-def new_recovery_key():
-    raw = "".join(secrets.choice(_RK_ALPHABET) for _ in range(16))
-    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
-
-
-def norm_recovery_key(s):
-    return re.sub(r"[^A-Z0-9]", "", (s or "").upper())
+def developer_mode():
+    for d in dict.fromkeys((APP_DIR, os.path.dirname(APP_DIR))):
+        try:
+            with open(os.path.join(d, "developer.md"), encoding="utf-8", errors="ignore") as f:
+                text = f.read(8192)
+        except OSError:
+            continue
+        for tok in re.findall(r"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3}", text):
+            h = hashlib.sha256(re.sub(r"[^A-Z0-9]", "", tok.upper()).encode()).hexdigest()
+            if secrets.compare_digest(h, DEV_KEY_SHA256):
+                return True
+    return False
 
 
 # ---- Focus lock / guardian --------------------------------------------------
@@ -673,7 +679,9 @@ DEFAULT_CFG = {
     "menu_exit": False,          # show "Exit Task Master" in the ⋯ menu
     "hard_close": False,         # Focus lock: very hard to close + a guardian restarts it
     "startup_before_focus": None,  # "Start with Windows" as it was before Focus lock turned it on
-    "recovery": "",              # recovery key (salted hash only) for the F9 recovery panel
+    "pin_reset_at": 0,           # "Forgot your PIN?": when the reset was asked for (0 = none)
+    "pin_reset_email": "",       # the Google account to sign in with again ("" = not signed in then)
+    "pin_reset_stage": "",       # "" while waiting | "signin" = waiting for that Google account
 }
 
 
@@ -2531,6 +2539,8 @@ class Notifier:
         self.slots = []
 
     def notify(self, header, title, msg="", color=NV, icon="ring", sound=True):
+        if self.app.locked and header != "PIN lock":
+            title, msg = header, "Unlock Task Master to see the details."    # nothing private while locked
         if sound:
             self.app.play("notify")
         if self.app.tracker.fullscreen and self.app.cfg.get("hold_in_fullscreen", True):
@@ -4547,12 +4557,11 @@ class SettingsWin:
                         "Lock again after about a minute with no activity")
             r = self.row(k, "Lock now")
             self.button(r, "Lock", lambda: (app.lock(), self.close()))
-        r = self.row(k, "Recovery key",
-                     "Opens the F9 recovery panel if you forget your PIN. Making a new one replaces the old one."
-                     if app.cfg.get("recovery") else "Not made yet \u2014 made when you set a PIN or turn on "
-                     "Focus lock")
-        self.button(r, "New key" if app.cfg.get("recovery") else "Make one",
-                    lambda: (app.ensure_recovery_key(renew=True), self.show("privacy")))
+        if has:
+            tk.Label(k, text="Forgot your PIN? On the lock screen, choose \u201cForgot your PIN?\u201d. After an hour "
+                             "you sign in with your Google account again (or, without Google, the PIN is removed).",
+                     font=F["tiny"], fg=SUB, bg=SURF, wraplength=self.app.S(440), justify="left").pack(
+                anchor="w", padx=self.app.S(16), pady=(0, self.app.S(12)))
         k = self.card()
         r = self.row(k, "Your data folder", BASE, first=True)
         self.button(r, "Open", app.open_folder)
@@ -5720,6 +5729,8 @@ class TrayIcon:
         return n
 
     def tip(self):
+        if self.app.locked:
+            return f"{APP_NAME} \u2014 locked"
         try:
             return f"{APP_NAME} \u2014 {fmt_dur(self.app.active_today())} screen time today"
         except Exception:
@@ -5798,57 +5809,22 @@ class TrayIcon:
             pass
 
 
-class RecoveryKeyDialog:
-    """Shows a new recovery key once. Only its hash is kept, so it can't be shown again later."""
-    def __init__(self, app, key):
-        S = app.S
-        t = self.t = Dialog(app.root)
-        t.title("Task Master \u00b7 Recovery key")
-        t.configure(bg=BG)
-        dark_titlebar(t)
-        t.resizable(False, False)
-        t.attributes("-topmost", True)
-        pad = S(24)
-        tk.Label(t, text="Your recovery key", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w", padx=pad,
-                                                                                  pady=(pad, S(4)))
-        tk.Message(t, text="Write this down and keep it somewhere safe. If you forget your PIN, press F9 on "
-                           "Task Master and type this key to unlock it, remove the PIN, or turn Focus lock off.\n\n"
-                           "It is shown only now. You can make a new one any time in Settings \u2192 Privacy.",
-                   font=F["small"], fg=SUB, bg=BG, width=S(400), justify="left").pack(anchor="w", padx=pad)
-        mono = tkfont.Font(family="Consolas", size=max(14, S(16)), weight="bold")
-        box = tk.Entry(t, font=mono, fg=AMBER, bg=SURF2, relief="flat", justify="center",
-                       readonlybackground=SURF2)
-        box.insert(0, key)
-        box.config(state="readonly")                       # selectable, so it can be copied
-        box.pack(fill="x", padx=pad, pady=S(14), ipady=S(8))
-        ok = tk.Label(t, text="I've saved it", font=F["semi"], bg=BLUE, fg="white", padx=S(20), pady=S(8),
-                      cursor="hand2")
-        ok.pack(anchor="e", padx=pad, pady=(0, pad))
-        ok.bind("<Button-1>", lambda e: t.destroy())
-        pillify(ok, BLUE, "#6a9dff", radius=S(8))
-        t.update_idletasks()
-        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
-        t.geometry(f"+{(t.winfo_screenwidth() - w) // 2}+{(t.winfo_screenheight() - h) // 2}")
-        t.lift(); t.focus_force()
-
-
 class DevPanel:
-    """Recovery panel (F9), opened with your own recovery key. Lets you recover if you forget your
-    PIN: unlock the app, turn the PIN lock off, or switch Focus lock off without the usual challenge.
-    There is no built-in password: without a recovery key it explains the other ways out."""
+    """Developer options (F9) for testing: unlock, remove the PIN, skip the PIN-reset wait, switch
+    Focus lock off without the code test. Only opens when developer.md with the developer key is in
+    the program folder (see developer_mode); normal installs never have it."""
     def __init__(self, app):
         self.app = app
-        self.tries = 0
         S = app.S
         t = self.t = Dialog(app.root)
-        t.title("Task Master \u00b7 Recovery")
+        t.title("Task Master \u00b7 Developer")
         t.configure(bg=BG)
         dark_titlebar(t)
         t.resizable(False, False)
         t.attributes("-topmost", True)
         self.body = tk.Frame(t, bg=BG)
         self.body.pack(fill="both", expand=True, padx=S(26), pady=S(26))
-        self._gate()
+        self._options()
         t.bind("<Escape>", lambda e: t.destroy())
         t.update_idletasks()
         self._center()
@@ -5871,71 +5847,11 @@ class DevPanel:
         for w in self.body.winfo_children():
             w.destroy()
 
-    def _gate(self):
-        S = self.app.S
-        self._clear()
-        lg = self.app.logo_img(38)
-        if lg:
-            self._lg = lg
-            tk.Label(self.body, image=lg, bg=BG).pack()
-        tk.Label(self.body, text="Recovery", font=F["h1"], fg=TXT, bg=BG).pack(pady=(S(8), S(2)))
-        if not self.app.cfg.get("recovery"):
-            tk.Message(self.body, text="No recovery key has been made on this PC yet.\n\n"
-                                       "Forgot your PIN? Close Task Master from the tray, open the data folder "
-                                       f"({BASE}), and in config.json set \"pin\" to \"\". Focus lock always "
-                                       "stops if you create a file named DISABLE_GUARDIAN.txt in that folder, "
-                                       "or uninstall Task Master.",
-                       font=F["small"], fg=SUB, bg=BG, width=S(360), justify="left").pack(pady=(S(6), 0))
-            close = tk.Label(self.body, text="Close", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(8),
-                             cursor="hand2")
-            close.pack(pady=(S(14), 0))
-            close.bind("<Button-1>", lambda e: self.t.destroy())
-            pillify(close, SURF2, HOVER, radius=S(8))
-            return
-        tk.Label(self.body, text="Type your recovery key.", font=F["small"], fg=SUB, bg=BG).pack()
-        cell = tk.Frame(self.body, bg=SURF2, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BLUE)
-        cell.pack(pady=S(16))
-        big = tkfont.Font(family="Consolas", size=max(12, S(14)))
-        self.pw = tk.Entry(cell, font=big, bg=SURF2, fg=TXT, insertbackground=BLUE,
-                           relief="flat", bd=0, justify="center", width=22)
-        self.pw.pack(padx=S(14), pady=S(9))
-        self.pw.focus_set()
-        self.msg = tk.Label(self.body, text="", font=F["tiny"], fg=RED, bg=BG)
-        self.msg.pack()
-        b = tk.Label(self.body, text="Unlock", font=F["semi"], bg=BLUE, fg="white", padx=S(24), pady=S(9),
-                     cursor="hand2")
-        b.pack(pady=(S(12), 0))
-        b.bind("<Button-1>", lambda e: self._check())
-        pillify(b, BLUE, "#6a9dff", radius=S(9))
-        self.pw.bind("<Return>", lambda e: self._check())
-
-    def _check(self):
-        if str(self.pw["state"]) == "disabled":
-            return
-        if pin_verify(norm_recovery_key(self.pw.get()), self.app.cfg.get("recovery", "")):
-            self._options()
-            return
-        self.tries += 1
-        self.pw.delete(0, "end")
-        if self.tries % 5:
-            self.msg.config(text="Wrong recovery key")
-            return
-        self.pw.config(state="disabled")                   # 5 wrong tries: wait a little
-
-        def tick(n):
-            if not self.t.winfo_exists():
-                return
-            if n <= 0:
-                self.pw.config(state="normal"); self.msg.config(text=""); self.pw.focus_set(); return
-            self.msg.config(text=f"Too many tries \u2014 wait {n}s")
-            self.t.after(1000, lambda: tick(n - 1))
-        tick(30)
-
     def _options(self):
         app, S = self.app, self.app.S
         self._clear()
-        tk.Label(self.body, text="Recovery options", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
-        tk.Label(self.body, text="Recovery controls \u2014 use with care.", font=F["small"], fg=SUB,
+        tk.Label(self.body, text="Developer options", font=F["h1"], fg=TXT, bg=BG).pack(anchor="w")
+        tk.Label(self.body, text="For testing \u2014 developer.md is in the program folder.", font=F["small"], fg=SUB,
                  bg=BG).pack(anchor="w", pady=(S(2), S(14)))
 
         def action(label, desc, fn, danger=False):
@@ -5954,6 +5870,8 @@ class DevPanel:
 
         action("Unlock now", "Open the app past the PIN lock right now.", self._do_unlock)
         action("Turn off PIN lock", "Remove the PIN completely (no lock screen any more).", self._do_nopin)
+        action("Finish PIN-reset wait", "Skip the one-hour wait of a \u201cForgot your PIN?\u201d request now.",
+               self._do_reset_now)
         action("Disable Focus lock", "Switch Focus lock off and stop the guardian \u2014 no code challenge.",
                self._do_nohard, danger=True)
         close = tk.Label(self.body, text="Close", font=F["semi"], bg=SURF2, fg=TXT, padx=S(18), pady=S(8),
@@ -5970,7 +5888,7 @@ class DevPanel:
             fn()
             self.ok.config(text="Done \u2714")
         except Exception:
-            log("recovery panel: " + traceback.format_exc())
+            log("developer panel: " + traceback.format_exc())
             self.ok.config(text="Error (see log)", fg=RED)
 
     def _do_unlock(self):
@@ -5978,9 +5896,15 @@ class DevPanel:
             self.app.unlock()
 
     def _do_nopin(self):
+        self.app.clear_pin_reset()
         self.app.set_cfg("pin", "")
         if self.app.locked:
             self.app.unlock()
+
+    def _do_reset_now(self):
+        if self.app.cfg.get("pin_reset_at"):
+            self.app.set_cfg("pin_reset_at", time.time() - PIN_RESET_WAIT)
+            self.app.pin_reset_tick()
 
     def _do_nohard(self):
         self.app.disable_hard_close()
@@ -6082,8 +6006,6 @@ class PinDialog:
         self.t.grab_release(); self.t.destroy()
         if self.on_done:
             self.on_done()
-        if self.mode == "set":
-            app.ensure_recovery_key()
 
 
 class HardCloseAgree:
@@ -6307,7 +6229,7 @@ class App:
         set_low_priority()
         self.root.protocol("WM_DELETE_WINDOW", self.request_exit)
         self.root.bind("<Key>", self._lock_keypress, add="+")    # PIN typing (window level)
-        self.root.bind("<F9>", lambda e: self.open_dev(), add="+")   # recovery panel (needs the recovery key)
+        self.root.bind("<F9>", lambda e: self.open_dev(), add="+")   # developer options (only with developer.md)
         self.root.bind_all("<Button>", self._touch, add="+")
         self.root.bind_all("<Key>", self._touch, add="+")
         self.root.bind_all("<Motion>", self._touch, add="+")      # moving over the widget = active
@@ -7121,6 +7043,8 @@ class App:
         TaskDialog(self, date)
 
     def open_calendar(self):
+        if self.locked:
+            return self.show_locked()
         for w in self.cal_wins:
             try:
                 w.t.deiconify()
@@ -7131,22 +7055,25 @@ class App:
                 pass
         self.cal_wins = [CalendarWin(self)]
 
-    def ensure_recovery_key(self, renew=False):
-        """Make a recovery key (shown once) if there isn't one yet, or a new one when asked."""
-        if self.cfg.get("recovery") and not renew:
-            return
-        key = new_recovery_key()
-        self.set_cfg("recovery", pin_hash(norm_recovery_key(key)))
-        self.root.after(200, lambda: RecoveryKeyDialog(self, key))
-
     def open_dev(self):
+        if not developer_mode():
+            return                                    # F9 does nothing on normal installs
         if getattr(self, "_dev", None) and self._dev.t.winfo_exists():
             self._dev.t.lift(); self._dev.t.focus_force(); return
         if IS_WIN and getattr(self, "my_hwnd", None):
             force_foreground(self.my_hwnd)
         self._dev = DevPanel(self)
 
+    def show_locked(self):
+        """Locked: show the lock screen instead of opening a window with your data."""
+        if not self.visible:
+            self.toggle_visible()
+        else:
+            self._focus_lock(force=True)
+
     def open_settings(self):
+        if self.locked:
+            return self.show_locked()
         sw = getattr(self, "settings_win", None)
         if sw is not None:
             try:
@@ -7261,6 +7188,8 @@ class App:
 
     def google_changed(self, light=False):
         """Google sign-in / sync status changed: update the header photo and the Settings panel."""
+        if not light and self.cfg.get("pin_reset_stage") == "signin":
+            self.root.after_idle(lambda: (self.check_reset_signin(), self.render_reset_box()))
         try:
             if not self.gsync.busy and self.h_date.cget("fg") == AMBER:
                 d = dt.date.today()
@@ -7359,7 +7288,6 @@ class App:
             self._focus_startup(True)
             if not mutex_alive(GUARD_MUTEX):
                 spawn_guardian()
-        self.ensure_recovery_key()
 
     def disable_hard_close(self):
         self.set_cfg("hard_close", False)
@@ -7678,6 +7606,8 @@ class App:
                 self.tray.update_tip()
             if self.ticks % 5 == 0 and self.cfg.get("pin_mode") in ("desktop", "bottom"):
                 self.push_bottom()          # safety net (does nothing unless the position is wrong)
+            if self.cfg.get("pin_reset_at"):
+                self.pin_reset_tick()
             if not self.locked and self.cfg.get("pin") and self.cfg.get("lock_idle") \
                     and time.time() - self.last_active > 60:
                 self.lock()
@@ -7725,6 +7655,149 @@ class App:
             if now - self.last_active > 1:
                 self.last_active = now
 
+    # ---------- "Forgot your PIN?" ----------
+    def clear_pin_reset(self):
+        for k in ("pin_reset_at", "pin_reset_email", "pin_reset_stage"):
+            self.cfg[k] = DEFAULT_CFG[k]
+        save_cfg(self.cfg)
+
+    def request_pin_reset(self):
+        g = getattr(self, "gsync", None)
+        email = g.state.get("email", "") if g is not None and g.signed_in else ""
+        self.cfg["pin_reset_at"] = time.time()
+        self.cfg["pin_reset_email"] = email
+        self.cfg["pin_reset_stage"] = ""
+        save_cfg(self.cfg)
+        self._confirm_reset = False
+        self.render_reset_box()
+
+    def _finish_pin_reset(self):
+        self.clear_pin_reset()
+        self.set_cfg("pin", "")
+        if self.locked:
+            self.unlock()
+        self.notifier.notify("PIN lock", "Your PIN was removed",
+                             "You can set a new one in Settings \u2192 Privacy.", GREEN, "check")
+
+    def pin_reset_tick(self):
+        """Every 2 s while a reset is pending: after the hour, sign out of Google and wait for the same
+        account (or, if you weren't signed in with Google, just remove the PIN)."""
+        at = self.cfg.get("pin_reset_at")
+        if not at:
+            return
+        if not self.cfg.get("pin"):                        # PIN removed some other way
+            self.clear_pin_reset()
+            return
+        if self.cfg.get("pin_reset_stage") != "signin" and time.time() - at >= PIN_RESET_WAIT:
+            if self.cfg.get("pin_reset_email"):
+                self.cfg["pin_reset_stage"] = "signin"
+                save_cfg(self.cfg)
+                if self.gsync.signed_in:
+                    self.gsync.logout()                    # signed out; your data stays hidden until you
+                if not self.locked:                        # sign in again with the same account
+                    self.lock()
+                self.render_reset_box()
+            else:
+                self._finish_pin_reset()
+            return
+        if self.locked and self.ticks % 15 == 0:          # keep the "min left" text fresh
+            self.render_reset_box()
+
+    def check_reset_signin(self):
+        """Google sign-in finished: is it the account the reset was asked for?"""
+        if self.cfg.get("pin_reset_stage") != "signin" or not self.gsync.signed_in:
+            return
+        want = (self.cfg.get("pin_reset_email") or "").strip().lower()
+        got = (self.gsync.state.get("email") or "").strip().lower()
+        if want and got == want:
+            self._finish_pin_reset()
+        else:
+            self._reset_error = f"That was {got or 'another account'}. Sign in as {want}."
+            self.gsync.logout()
+            self.render_reset_box()
+
+    def render_reset_box(self):
+        """The bottom of the lock screen: the "Forgot your PIN?" link, the confirm step, the hour
+        countdown, or the "Sign in with Google" button."""
+        box = getattr(self, "_reset_box", None)
+        if not self.locked or box is None:
+            return
+        try:
+            if not box.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        S, CB = self.S, self._lock_cb
+        at = self.cfg.get("pin_reset_at")
+        stage = self.cfg.get("pin_reset_stage")
+        g = getattr(self, "gsync", None)
+        if not at:
+            view = ("confirm",) if self._confirm_reset else ("link",)
+        elif stage == "signin":
+            view = ("signin", bool(g and g.login_busy), getattr(self, "_reset_error", ""))
+        else:
+            view = ("wait", max(1, int((PIN_RESET_WAIT - (time.time() - at)) // 60) + 1))
+        if view == self._reset_view:
+            return                                          # nothing changed: no redraw
+        self._reset_view = view
+        for w in box.winfo_children():
+            w.destroy()
+        W = S(250)
+
+        def link(text, cmd, col=BLUE):
+            l = tk.Label(box, text=text, font=F["small_b"], fg=col, bg=CB, cursor="hand2")
+            l.bind("<Button-1>", lambda e: cmd())
+            return l
+
+        def btn(parent, text, cmd, fill, hot, fg="white"):
+            b = tk.Label(parent, text=text, font=F["small_b"], bg=fill, fg=fg, padx=S(14), pady=S(6),
+                         cursor="hand2")
+            b.bind("<Button-1>", lambda e: cmd())
+            pillify(b, fill, hot, radius=S(8))
+            return b
+
+        if view[0] == "link":
+            link("Forgot your PIN?", lambda: (setattr(self, "_confirm_reset", True), self.render_reset_box()),
+                 DIM).pack()
+        elif view[0] == "confirm":
+            email = g.state.get("email", "") if g is not None and g.signed_in else ""
+            txt = (f"In 1 hour you'll be signed out of Google. Sign in again as {email} to unlock and remove "
+                   "the PIN. Until then everything stays hidden." if email else
+                   "In 1 hour the PIN will be removed. Until then everything stays hidden.")
+            tk.Label(box, text="Reset your PIN?", font=F["semi"], fg=TXT, bg=CB).pack()
+            tk.Label(box, text=txt + " Remember it before then? Just type it.", font=F["tiny"], fg=SUB, bg=CB,
+                     wraplength=W, justify="center").pack(pady=(S(3), S(8)))
+            row = tk.Frame(box, bg=CB)
+            row.pack()
+            btn(row, "Cancel", lambda: (setattr(self, "_confirm_reset", False), self.render_reset_box()),
+                SURF2, HOVER, TXT).pack(side="left", padx=S(4))
+            btn(row, "Request reset", self.request_pin_reset, BLUE, "#6a9dff").pack(side="left", padx=S(4))
+        elif view[0] == "wait":
+            tk.Label(box, text=f"PIN reset requested \u00b7 {view[1]} min left", font=F["small_b"], fg=AMBER,
+                     bg=CB).pack()
+            email = self.cfg.get("pin_reset_email")
+            tk.Label(box, text=(f"Then sign in with Google as {email}." if email else
+                                "Then the PIN is removed.") + " Type your PIN to cancel.",
+                     font=F["tiny"], fg=SUB, bg=CB, wraplength=W, justify="center").pack(pady=(S(2), 0))
+        else:
+            email = self.cfg.get("pin_reset_email")
+            tk.Label(box, text="Sign in to unlock", font=F["semi"], fg=TXT, bg=CB).pack()
+            tk.Label(box, text=f"Use your Google account {email}.", font=F["tiny"], fg=SUB, bg=CB,
+                     wraplength=W, justify="center").pack(pady=(S(2), S(8)))
+            if view[1]:
+                tk.Label(box, text="Finish signing in in your browser\u2026", font=F["tiny_b"], fg=AMBER,
+                         bg=CB).pack()
+            else:
+                btn(box, "Sign in with Google", self._reset_login, BLUE, "#6a9dff").pack()
+            if view[2]:
+                tk.Label(box, text=view[2], font=F["tiny"], fg=RED, bg=CB, wraplength=W,
+                         justify="center").pack(pady=(S(6), 0))
+
+    def _reset_login(self):
+        self._reset_error = ""
+        self.gsync.login()
+        self.render_reset_box()
+
     # ---------- PIN lock ----------
     def _switch_lock(self):
         if getattr(self, "_pending_lock", False) and not self.locked:
@@ -7736,6 +7809,8 @@ class App:
             return
         self.locked = True
         self._pin_buf = ""
+        if getattr(self, "tray", None):
+            self.tray.update_tip()
         if not startup:                                   # hide any open windows with data on them
             for w in list(self.root.winfo_children()):
                 if isinstance(w, tk.Toplevel):
@@ -7784,7 +7859,12 @@ class App:
         self._paint_dots()
         self._lock_msg = tk.Label(box, text="", font=F["small"], fg=RED, bg=CB)
         self._lock_msg.pack(pady=(S(6), 0))
-        tk.Label(box, text="Forgot your PIN? Press F9", font=F["tiny"], fg=DIM, bg=CB).pack(pady=(S(4), 0))
+        self._lock_cb = CB
+        self._reset_box = tk.Frame(box, bg=CB)
+        self._reset_box.pack(pady=(S(8), 0))
+        self._reset_view = None
+        self._confirm_reset = False
+        self.render_reset_box()
         # clicking anywhere on the lock screen makes it ready for typing
         for w in [f, box] + list(box.winfo_children()) + list(dots.winfo_children()):
             w.bind("<Button-1>", lambda e: self._focus_lock(force=True), add="+")
@@ -7853,6 +7933,10 @@ class App:
         if not self.locked or len(self._pin_buf) != 4:
             return
         if pin_verify(self._pin_buf, self.cfg.get("pin", "")):
+            if self.cfg.get("pin_reset_at"):
+                self.clear_pin_reset()             # you remembered it: the reset request is cancelled
+                self.notifier.notify("PIN lock", "Reset request cancelled", "You typed the right PIN.", BLUE,
+                                     "check", sound=False)
             self.unlock()
         else:
             self._pin_buf = ""
@@ -7864,6 +7948,8 @@ class App:
         self.locked = False
         self.last_active = time.time()
         self._pin_buf = ""
+        if getattr(self, "tray", None):
+            self.tray.update_tip()
         if self.lock_frame:
             try:
                 self.lock_frame.destroy()

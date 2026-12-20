@@ -33,9 +33,10 @@ disguised.
 **Recovery:** if you ever need to stop the guardian, create an empty file named `DISABLE_GUARDIAN.txt` in
 your data folder (`%APPDATA%\Task Master`), or just uninstall Task Master — the uninstaller stops it for you.
 
-**Forgot your PIN?** Press **F9** on Task Master and type your **recovery key** (made on your PC and shown once
-when you first set a PIN or turn on Focus lock; make a new one in Settings → Privacy). There is no built-in
-master password.
+**Forgot your PIN?** On the lock screen choose **Forgot your PIN?** → **Request reset**, then wait one hour
+(typing the right PIN in the meantime cancels it). If you were signed in with Google, Task Master then signs
+you out, and everything stays hidden until you sign in again **with the same Google account** – then the PIN
+is removed. Without Google, the PIN is simply removed after the hour. There is no master password.
 
 ## Uninstall
 Windows **Settings → Apps → Task Master → Uninstall**. You will be asked whether to keep your data.

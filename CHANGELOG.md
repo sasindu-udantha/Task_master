@@ -1,3 +1,13 @@
+## 2.3.3
+
+- **Forgot your PIN? – new reset.** On the lock screen choose "Forgot your PIN?" and request a reset.
+  After one hour Task Master signs you out of Google and keeps everything hidden until you sign in again
+  with the same Google account; then the PIN is removed. Without Google, the PIN is removed after the
+  hour. Typing the right PIN during the wait cancels the request. The recovery key is gone.
+- **Nothing private while locked:** the tray tooltip no longer shows your screen time, notifications
+  don't show task names, and Calendar / Settings from the tray show the lock screen instead.
+- F9 no longer opens anything on normal installs (it's a developer tool now).
+
 ## 2.3.2
 
 - **No more glitch when a window opens.** Settings, Calendar, details and every dialog now stay
