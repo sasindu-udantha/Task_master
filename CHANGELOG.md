@@ -1,3 +1,10 @@
+## 2.2.9
+
+- Screen time now counts a playing video as active even in a window with no keyboard or mouse: while
+  you're idle it checks whether the on-screen picture is still changing (a video), and only stops
+  counting when the screen is actually static. It never captures the screen while you type or over a
+  fullscreen game, so there's no performance cost during gaming. Toggle in Settings -> Screen time.
+
 ## 2.2.8
 
 - Developer panel: press F9 (works even while the PIN lock is on) and enter the developer password to

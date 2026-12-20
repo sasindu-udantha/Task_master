@@ -30,7 +30,7 @@ except ImportError:
     winsound = None
 
 APP_NAME = "Task Master"
-APP_VERSION = "2.2.8"
+APP_VERSION = "2.2.9"
 GITHUB_REPO = "sasindu-udantha/Task_master"
 MUTEX_NAME = "TaskMaster_SingleInstance"
 OLD_TITLES = ("FocusDesk",)                       # windows of older versions to take over
@@ -554,6 +554,7 @@ DEFAULT_CFG = {
     "alpha": 0.94,
     "idle_threshold": 90,        # seconds without input = away
     "fullscreen_active": True,   # games/videos in fullscreen count as active
+    "screen_motion": True,       # on-screen motion (a playing video) counts as active, even windowed
     "hold_in_fullscreen": True,  # don't pop windows over a fullscreen game
     "sound": True,
     "pin_mode": "desktop",       # desktop | bottom | top
@@ -1159,6 +1160,8 @@ class Tracker:
         self.cur = None        # current usage session [app, site, title, start, last]
         self.runs = {}         # app name -> app_runs id (window currently open)
         self.n = 0
+        self._frame = None     # last low-res snapshot of the foreground window (for motion check)
+        self._frame_hwnd = None
 
     def _u(self, key, v):
         self.usage[key] = self.usage.get(key, 0.0) + v
@@ -1226,6 +1229,29 @@ class Tracker:
             self.app.store.close_run(rid, now_ts)
         self.runs.clear()
 
+    def _screen_moving(self, hwnd):
+        """True if the foreground window's picture is changing (e.g. a video is playing). Only called
+        when you've been idle, and never over a fullscreen game, so it costs nothing while you play."""
+        if not IS_WIN or not hwnd:
+            return False
+        try:
+            from PIL import ImageGrab
+            r = wt.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                return False
+            if r.right - r.left < 40 or r.bottom - r.top < 40:
+                return False
+            im = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom), all_screens=True)
+            data = list(im.convert("L").resize((32, 32)).getdata())
+            prev, self._frame = self._frame, data
+            prev_h, self._frame_hwnd = self._frame_hwnd, hwnd
+            if prev is None or prev_h != hwnd:
+                return True                       # first look at this window: assume it's in use
+            diff = sum(abs(a - b) for a, b in zip(data, prev)) / len(data)
+            return diff > 2.5                     # average pixel change -> something is moving
+        except Exception:
+            return False
+
     def tick(self):
         now = time.monotonic()
         delta, self.last = now - self.last, now
@@ -1248,19 +1274,24 @@ class Tracker:
             self._end_session(now_ts - idle)
             return
         media = fs and self.app.cfg.get("fullscreen_active", True)
+        motion = False
         if idle >= self.app.cfg.get("idle_threshold", 90) and not media:
-            self._discard_pending()
-            self._end_session(now_ts - idle)     # session really ended at your last input
-            return
+            # no keyboard/mouse for a while: is a video playing on screen? if not, you're away.
+            if self.app.cfg.get("screen_motion", True) and self._screen_moving(hwnd):
+                motion = True
+            else:
+                self._discard_pending()
+                self._end_session(now_ts - idle)   # session really ended at your last input
+                return
         name, site = classify(exe, title, pid)
         key = (day, d.hour, name, site)
         self._u(key, delta)
         self._d(day, act=delta, ts=now_ts)
         self._session(name, site, title, now_ts, delta)
-        if idle > 5 and not media:
+        if idle > 5 and not media and not motion:
             self.pending.append((key, delta))
         else:
-            self.pending.clear()
+            self.pending.clear()                   # input, a fullscreen video, or on-screen motion = real use
 
     def flush(self):
         try:
@@ -4072,6 +4103,9 @@ class SettingsWin:
                     fmt=lambda v: f"{v // 60}m {v % 60}s" if v % 60 else f"{v // 60}m", first=True)
         self.toggle(k, "Fullscreen counts as active", "fullscreen_active",
                     "Games with a controller and videos you watch without touching the mouse")
+        self.toggle(k, "On-screen motion counts as active", "screen_motion",
+                    "A playing video keeps counting even in a window, with no keyboard or mouse "
+                    "(only checked while you're idle, never over a fullscreen game)")
 
     def page_privacy(self):
         app = self.app
